@@ -1,5 +1,6 @@
 package com.example.ui.search
 
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,11 +8,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -39,6 +44,11 @@ import com.example.ui.components.GlassIconButton
 import com.example.ui.components.GlassPillButton
 import com.example.ui.components.MoviePosterImage
 import com.example.ui.components.RewatchSymbolCounterButton
+import com.example.ui.components.holdToReorderItem
+import com.example.ui.library.LibraryCompactRowCard
+import com.example.ui.library.LibraryIconGridCard
+import com.example.ui.library.LibraryItemCard
+import com.example.ui.library.LibraryViewMode
 import com.example.ui.theme.DeepBlack
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FrostWhite
@@ -57,10 +67,24 @@ fun SearchScreen(
     onMarkWatched: (MovieItem) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val repository = remember { CineverseRepository(context) }
+    val repository = remember { CineverseRepository.getInstance(context) }
+    val prefs = remember(context) { context.getSharedPreferences("cineverse_vault", Context.MODE_PRIVATE) }
     val coroutineScope = rememberCoroutineScope()
     val socialDiscoveries by repository.socialDiscoveries.collectAsStateWithLifecycle()
     val searchHistory by repository.searchHistory.collectAsStateWithLifecycle()
+
+    // Persistent 6-mode View Switcher for Search Results & Social Mentions
+    var currentViewMode by remember {
+        mutableStateOf(
+            LibraryViewMode.fromName(
+                prefs.getString("search_view_mode", LibraryViewMode.DETAIL.name),
+                LibraryViewMode.DETAIL
+            )
+        )
+    }
+    var showViewModeBar by remember { mutableStateOf(false) }
+    var selectedSearchIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var activeDraggingAnchorId by remember { mutableStateOf<String?>(null) }
 
     var query by remember { mutableStateOf("") }
     var selectedContentType by remember { mutableStateOf("All") }
@@ -281,7 +305,7 @@ fun SearchScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Quick Utility Row: Paste Caption / Social Discoveries Collection
+        // Quick Utility Row: Paste Caption / Social Discoveries Collection + 6-Mode View Switcher
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -302,6 +326,40 @@ fun SearchScreen(
                 isActive = showSocialDiscoveriesVault,
                 onClick = { showSocialDiscoveriesVault = !showSocialDiscoveriesVault }
             )
+
+            GlassPillButton(
+                text = currentViewMode.label,
+                icon = currentViewMode.icon,
+                isActive = showViewModeBar || currentViewMode != LibraryViewMode.DETAIL,
+                onClick = { showViewModeBar = !showViewModeBar },
+                modifier = Modifier.testTag("toggle_search_view_mode_btn")
+            )
+        }
+
+        AnimatedVisibility(visible = showViewModeBar) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("search_view_mode_bar"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LibraryViewMode.entries.forEach { mode ->
+                    GlassPillButton(
+                        text = mode.label,
+                        icon = mode.icon,
+                        compact = true,
+                        isActive = currentViewMode == mode,
+                        onClick = {
+                            currentViewMode = mode
+                            prefs.edit().putString("search_view_mode", mode.name).apply()
+                        },
+                        modifier = Modifier.testTag("search_view_mode_${mode.name.lowercase()}")
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -497,7 +555,7 @@ fun SearchScreen(
                             )
                             GlassPillButton(
                                 text = "Add Selected (${selectedMentionIds.size})",
-                                icon = Icons.Default.PlaylistAddCheck,
+                                icon = Icons.AutoMirrored.Filled.PlaylistAddCheck,
                                 isActive = selectedMentionIds.isNotEmpty(),
                                 onClick = {
                                     val selectedItems = activeVisibleMentions.filter { it.id in selectedMentionIds }
@@ -607,6 +665,45 @@ fun SearchScreen(
         // ==================== MAIN CONTENT AREA ====================
         val activeMentions = extractedMentions.filter { it.id !in skippedMentionIds }
         if (activeMentions.isNotEmpty()) {
+            fun gatherSelectedMentions(anchorId: String) {
+                val movingIds = if (selectedMentionIds.isNotEmpty()) selectedMentionIds + anchorId else setOf(anchorId)
+                if (movingIds.size <= 1) return
+                selectedMentionIds = movingIds
+                val anchor = extractedMentions.find { it.id == anchorId } ?: return
+                val bundle = listOf(anchor) + extractedMentions.filter { it.id in movingIds && it.id != anchorId }
+                val updated = mutableListOf<ExtractedMediaMention>()
+                var inserted = false
+                for (m in extractedMentions) {
+                    if (m.id == anchorId) {
+                        updated.addAll(bundle)
+                        inserted = true
+                    } else if (m.id !in movingIds) {
+                        updated.add(m)
+                    }
+                }
+                if (!inserted) updated.addAll(bundle)
+                extractedMentions = updated
+            }
+
+            fun moveMentionsByStep(anchorId: String, stepDelta: Int) {
+                if (stepDelta == 0) return
+                val movingIds = if (selectedMentionIds.isNotEmpty() && (anchorId in selectedMentionIds || selectedMentionIds.size > 1)) {
+                    selectedMentionIds + anchorId
+                } else {
+                    setOf(anchorId)
+                }
+                if (movingIds.size > 1) gatherSelectedMentions(anchorId)
+                val current = extractedMentions
+                val bundle = current.filter { it.id in movingIds }
+                val remaining = current.filterNot { it.id in movingIds }.toMutableList()
+                if (bundle.isEmpty() || remaining.isEmpty()) return
+                val firstIdx = current.indexOfFirst { it.id in movingIds }.coerceAtLeast(0)
+                val beforeCount = current.take(firstIdx).count { it.id !in movingIds }
+                val targetIdx = (beforeCount + stepDelta).coerceIn(0, remaining.size)
+                remaining.addAll(targetIdx, bundle)
+                extractedMentions = remaining
+            }
+
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 110.dp),
@@ -618,11 +715,19 @@ fun SearchScreen(
                     }
                     val libraryStatus = existingItem?.userStatus ?: "Not in Library"
                     val isSelected = mention.id in selectedMentionIds
+                    val effectiveCount = if (selectedMentionIds.isNotEmpty()) (selectedMentionIds + mention.id).size else 1
 
                     ExtractedMentionCard(
                         mention = mention,
                         libraryStatus = libraryStatus,
                         isSelected = isSelected,
+                        selectedCount = effectiveCount,
+                        isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != mention.id && isSelected,
+                        onPickedUpChanged = { pickedUp ->
+                            activeDraggingAnchorId = if (pickedUp) mention.id else null
+                        },
+                        onGatherMultiSelected = { gatherSelectedMentions(mention.id) },
+                        onReorderByStep = { stepDelta -> moveMentionsByStep(mention.id, stepDelta) },
                         onToggleSelect = {
                             selectedMentionIds = if (isSelected) selectedMentionIds - mention.id else selectedMentionIds + mention.id
                         },
@@ -671,7 +776,7 @@ fun SearchScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isSearching) "Searching real-time internet..." else "Live Results (${searchResults.size})",
+                    text = if (isSearching) "Searching real-time internet..." else "Live Results (${searchResults.size}) • ${currentViewMode.label}",
                     style = MaterialTheme.typography.titleMedium,
                     color = SteelBlue
                 )
@@ -716,57 +821,253 @@ fun SearchScreen(
                     }
                 }
             } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 110.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(searchResults) { movie ->
-                        val existingItem = userLibrary.find { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
-                        val isSaved = existingItem != null
-                        SearchResultCard(
-                            movie = existingItem ?: movie,
-                            isSaved = isSaved,
-                            onClick = {
-                                if (query.isNotBlank() && !isSocialUrl) {
-                                    repository.addSearchHistory(query.trim())
-                                } else {
-                                    repository.addSearchHistory(movie.title)
-                                }
-                                onMovieClick(existingItem ?: movie)
-                            },
-                            onAdd = {
-                                if (query.isNotBlank() && !isSocialUrl) {
-                                    repository.addSearchHistory(query.trim())
-                                }
-                                repository.addToWatchlist(existingItem ?: movie)
-                                onAddToWatchlist(existingItem ?: movie)
-                            },
-                            onMarkWatched = {
-                                if (query.isNotBlank() && !isSocialUrl) {
-                                    repository.addSearchHistory(query.trim())
-                                }
-                                val target = existingItem ?: movie
-                                val r = if (target.userRating > 0) target.userRating else 8
-                                repository.markWatched(target, rating = r, review = target.userReview)
-                            },
-                            onIncrementRewatch = {
-                                val target = existingItem ?: movie
-                                val r = if (target.userRating > 0) target.userRating else 8
-                                if (target.userStatus == "Watched") {
-                                    repository.logRewatch(target, sessionRating = r, sessionNotes = "Logged rewatch from Search")
-                                } else {
-                                    repository.markWatched(target, rating = r, review = target.userReview)
-                                }
-                            },
-                            onRateChange = { newRating ->
-                                if (existingItem != null) {
-                                    repository.updateRating(existingItem.id, newRating)
-                                } else {
-                                    repository.markWatched(movie, rating = newRating, review = "")
-                                }
+                fun gatherSearchSelected(anchorId: String) {
+                    val movingIds = if (selectedSearchIds.isNotEmpty()) selectedSearchIds + anchorId else setOf(anchorId)
+                    if (movingIds.size <= 1) return
+                    selectedSearchIds = movingIds
+                    val anchor = searchResults.find { it.id == anchorId } ?: return
+                    val bundle = listOf(anchor) + searchResults.filter { it.id in movingIds && it.id != anchorId }
+                    val updated = mutableListOf<MovieItem>()
+                    var inserted = false
+                    for (m in searchResults) {
+                        if (m.id == anchorId) {
+                            updated.addAll(bundle)
+                            inserted = true
+                        } else if (m.id !in movingIds) {
+                            updated.add(m)
+                        }
+                    }
+                    if (!inserted) updated.addAll(bundle)
+                    searchResults = updated
+                }
+
+                fun moveSearchResultsByStep(anchorId: String, stepDelta: Int) {
+                    if (stepDelta == 0) return
+                    val movingIds = if (selectedSearchIds.isNotEmpty() && (anchorId in selectedSearchIds || selectedSearchIds.size > 1)) {
+                        selectedSearchIds + anchorId
+                    } else {
+                        setOf(anchorId)
+                    }
+                    if (movingIds.size > 1) gatherSearchSelected(anchorId)
+                    val current = searchResults
+                    val bundle = current.filter { it.id in movingIds }
+                    val remaining = current.filterNot { it.id in movingIds }.toMutableList()
+                    if (bundle.isEmpty() || remaining.isEmpty()) return
+                    val firstIdx = current.indexOfFirst { it.id in movingIds }.coerceAtLeast(0)
+                    val beforeCount = current.take(firstIdx).count { it.id !in movingIds }
+                    val targetIdx = (beforeCount + stepDelta).coerceIn(0, remaining.size)
+                    remaining.addAll(targetIdx, bundle)
+                    searchResults = remaining
+                }
+
+                when (currentViewMode) {
+                    LibraryViewMode.DETAIL -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(searchResults, key = { it.id }) { movie ->
+                                val existingItem = userLibrary.find { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+                                val isSaved = existingItem != null
+                                val displayMovie = existingItem ?: movie
+                                val isChecked = displayMovie.id in selectedSearchIds
+                                val effectiveCount = if (selectedSearchIds.isNotEmpty()) (selectedSearchIds + displayMovie.id).size else 1
+
+                                SearchResultCard(
+                                    movie = displayMovie,
+                                    isSaved = isSaved,
+                                    selectedCount = effectiveCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != displayMovie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) displayMovie.id else null
+                                    },
+                                    onGatherMultiSelected = { gatherSearchSelected(displayMovie.id) },
+                                    onReorderByStep = { stepDelta -> moveSearchResultsByStep(displayMovie.id, stepDelta) },
+                                    onClick = {
+                                        if (query.isNotBlank() && !isSocialUrl) {
+                                            repository.addSearchHistory(query.trim())
+                                        } else {
+                                            repository.addSearchHistory(movie.title)
+                                        }
+                                        onMovieClick(displayMovie)
+                                    },
+                                    onAdd = {
+                                        if (query.isNotBlank() && !isSocialUrl) {
+                                            repository.addSearchHistory(query.trim())
+                                        }
+                                        repository.addToWatchlist(displayMovie)
+                                        onAddToWatchlist(displayMovie)
+                                    },
+                                    onMarkWatched = {
+                                        if (query.isNotBlank() && !isSocialUrl) {
+                                            repository.addSearchHistory(query.trim())
+                                        }
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.markWatched(displayMovie, rating = r, review = displayMovie.userReview)
+                                    },
+                                    onIncrementRewatch = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        if (displayMovie.userStatus == "Watched") {
+                                            repository.logRewatch(displayMovie, sessionRating = r, sessionNotes = "Logged rewatch from Search")
+                                        } else {
+                                            repository.markWatched(displayMovie, rating = r, review = displayMovie.userReview)
+                                        }
+                                    },
+                                    onRateChange = { newRating ->
+                                        if (existingItem != null) {
+                                            repository.updateRating(existingItem.id, newRating)
+                                        } else {
+                                            repository.markWatched(movie, rating = newRating, review = "")
+                                        }
+                                    }
+                                )
                             }
-                        )
+                        }
+                    }
+
+                    LibraryViewMode.LIST -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(searchResults, key = { it.id }) { movie ->
+                                val existingItem = userLibrary.find { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+                                val displayMovie = existingItem ?: movie
+                                val isChecked = displayMovie.id in selectedSearchIds
+                                val effectiveCount = if (selectedSearchIds.isNotEmpty()) (selectedSearchIds + displayMovie.id).size else 1
+                                LibraryItemCard(
+                                    movie = displayMovie,
+                                    isCompactList = true,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedSearchIds = if (isChecked) selectedSearchIds - displayMovie.id else selectedSearchIds + displayMovie.id
+                                    },
+                                    onClick = { onMovieClick(displayMovie) },
+                                    onMoveWatched = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.markWatched(displayMovie, rating = r, review = displayMovie.userReview)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.addToWatchlist(displayMovie)
+                                        onAddToWatchlist(displayMovie)
+                                    },
+                                    onMoveDropped = { repository.updateStatus(displayMovie.id, "Dropped") },
+                                    onRewatch = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.logRewatch(displayMovie, sessionRating = r, sessionNotes = "Logged rewatch from Search")
+                                    },
+                                    onSliderRatingChange = { repository.updateRating(displayMovie.id, it) },
+                                    onRemove = { searchResults = searchResults.filterNot { it.id == movie.id } },
+                                    selectedCount = effectiveCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != displayMovie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) displayMovie.id else null
+                                    },
+                                    onGatherMultiSelected = { gatherSearchSelected(displayMovie.id) },
+                                    onReorderByStep = { stepDelta -> moveSearchResultsByStep(displayMovie.id, stepDelta) },
+                                    cardTagPrefix = "search_item_card_"
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.COMPACT -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("search_compact_list")
+                        ) {
+                            items(searchResults, key = { it.id }) { movie ->
+                                val existingItem = userLibrary.find { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+                                val displayMovie = existingItem ?: movie
+                                val isChecked = displayMovie.id in selectedSearchIds
+                                val effectiveCount = if (selectedSearchIds.isNotEmpty()) (selectedSearchIds + displayMovie.id).size else 1
+                                LibraryCompactRowCard(
+                                    movie = displayMovie,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedSearchIds = if (isChecked) selectedSearchIds - displayMovie.id else selectedSearchIds + displayMovie.id
+                                    },
+                                    onClick = { onMovieClick(displayMovie) },
+                                    onMoveWatched = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.markWatched(displayMovie, rating = r, review = displayMovie.userReview)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.addToWatchlist(displayMovie)
+                                        onAddToWatchlist(displayMovie)
+                                    },
+                                    onRewatch = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.logRewatch(displayMovie, sessionRating = r, sessionNotes = "Logged rewatch from Search")
+                                    },
+                                    onRemove = { searchResults = searchResults.filterNot { it.id == movie.id } },
+                                    selectedCount = effectiveCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != displayMovie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) displayMovie.id else null
+                                    },
+                                    onGatherMultiSelected = { gatherSearchSelected(displayMovie.id) },
+                                    onReorderByStep = { stepDelta -> moveSearchResultsByStep(displayMovie.id, stepDelta) },
+                                    cardTagPrefix = "search_item_card_"
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.LARGE_ICONS, LibraryViewMode.MEDIUM_ICONS, LibraryViewMode.SMALL_ICONS -> {
+                        val columns = when (currentViewMode) {
+                            LibraryViewMode.LARGE_ICONS -> 2
+                            LibraryViewMode.MEDIUM_ICONS -> 3
+                            LibraryViewMode.SMALL_ICONS -> 4
+                            else -> 2
+                        }
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(columns),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("search_icon_grid_$columns"),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(searchResults, key = { it.id }) { movie ->
+                                val existingItem = userLibrary.find { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+                                val displayMovie = existingItem ?: movie
+                                val isChecked = displayMovie.id in selectedSearchIds
+                                val effectiveCount = if (selectedSearchIds.isNotEmpty()) (selectedSearchIds + displayMovie.id).size else 1
+                                LibraryIconGridCard(
+                                    movie = displayMovie,
+                                    columns = columns,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedSearchIds = if (isChecked) selectedSearchIds - displayMovie.id else selectedSearchIds + displayMovie.id
+                                    },
+                                    onClick = { onMovieClick(displayMovie) },
+                                    onMoveWatched = {
+                                        val r = if (displayMovie.userRating > 0) displayMovie.userRating else 8
+                                        repository.markWatched(displayMovie, rating = r, review = displayMovie.userReview)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.addToWatchlist(displayMovie)
+                                        onAddToWatchlist(displayMovie)
+                                    },
+                                    onRemove = { searchResults = searchResults.filterNot { it.id == movie.id } },
+                                    selectedCount = effectiveCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != displayMovie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) displayMovie.id else null
+                                    },
+                                    onGatherMultiSelected = { gatherSearchSelected(displayMovie.id) },
+                                    onReorderByStep = { stepDelta -> moveSearchResultsByStep(displayMovie.id, stepDelta) },
+                                    cardTagPrefix = "search_item_card_"
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -879,6 +1180,11 @@ private fun ExtractedMentionCard(
     mention: ExtractedMediaMention,
     libraryStatus: String,
     isSelected: Boolean,
+    selectedCount: Int = 1,
+    isPartOfActiveMultiDrag: Boolean = false,
+    onPickedUpChanged: ((Boolean) -> Unit)? = null,
+    onGatherMultiSelected: (() -> Unit)? = null,
+    onReorderByStep: ((Int) -> Unit)? = null,
     onToggleSelect: () -> Unit,
     onConfirmUncertain: () -> Unit,
     onAddToWatchlist: () -> Unit,
@@ -891,7 +1197,18 @@ private fun ExtractedMentionCard(
     val isWatched = libraryStatus.equals("Watched", ignoreCase = true)
 
     GlassCard(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .holdToReorderItem(
+                itemKey = mention.id,
+                enabled = onReorderByStep != null,
+                isGrid = false,
+                selectedCount = selectedCount,
+                isPartOfActiveMultiDrag = isPartOfActiveMultiDrag,
+                onGatherMultiSelected = onGatherMultiSelected,
+                onPickedUpChanged = onPickedUpChanged,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            ),
         cornerRadius = 20.dp,
         onClick = onViewDetails
     ) {
@@ -1063,6 +1380,11 @@ private fun SocialDiscoveryRecordItem(
 fun SearchResultCard(
     movie: MovieItem,
     isSaved: Boolean = false,
+    selectedCount: Int = 1,
+    isPartOfActiveMultiDrag: Boolean = false,
+    onPickedUpChanged: ((Boolean) -> Unit)? = null,
+    onGatherMultiSelected: (() -> Unit)? = null,
+    onReorderByStep: ((Int) -> Unit)? = null,
     onClick: () -> Unit,
     onAdd: () -> Unit = {},
     onMarkWatched: () -> Unit = {},
@@ -1087,7 +1409,17 @@ fun SearchResultCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 160.dp),
+            .heightIn(min = 160.dp)
+            .holdToReorderItem(
+                itemKey = movie.id,
+                enabled = onReorderByStep != null,
+                stepThresholdDp = 96.dp,
+                selectedCount = selectedCount,
+                isPartOfActiveMultiDrag = isPartOfActiveMultiDrag,
+                onGatherMultiSelected = { onGatherMultiSelected?.invoke() },
+                onPickedUpChanged = { onPickedUpChanged?.invoke(it) },
+                onMoveByStep = { delta -> onReorderByStep?.invoke(delta) }
+            ),
         cornerRadius = 24.dp,
         onClick = onClick
     ) {
@@ -1146,13 +1478,14 @@ fun SearchResultCard(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.Top
                     ) {
                         Text(
                             text = movie.title.uppercase(),
-                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp, letterSpacing = 0.8.sp),
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp, lineHeight = 19.sp, letterSpacing = 0.8.sp),
                             color = FrostWhite,
-                            maxLines = 1,
+                            maxLines = 3,
+                            softWrap = true,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .weight(1f)

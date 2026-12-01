@@ -22,6 +22,7 @@ import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FrostWhite
 import com.example.ui.theme.IcyBlue
 import com.example.ui.theme.SteelBlue
+import java.util.Locale
 
 @Composable
 fun StatsScreen(
@@ -52,7 +53,7 @@ fun StatsScreen(
     val ratedMovies = displayList.filter { it.userRating > 0 }
     val avgRating = if (ratedMovies.isNotEmpty()) {
         val ratings = ratedMovies.map { it.userRating.toDouble() }
-        String.format("%.1f", ratings.average())
+        String.format(Locale.US, "%.1f", ratings.average())
     } else "—"
 
     // Real genre breakdown calculation

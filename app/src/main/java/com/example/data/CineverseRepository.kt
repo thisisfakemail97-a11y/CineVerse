@@ -102,6 +102,19 @@ class CineverseRepository(context: Context) {
             }
         }
 
+        fun clearImageCache(context: Context) {
+            try {
+                val shared = sharedImageLoader(context)
+                shared.memoryCache?.clear()
+                shared.diskCache?.clear()
+            } catch (_: Exception) { }
+            try {
+                val defaultLoader = coil.Coil.imageLoader(context)
+                defaultLoader.memoryCache?.clear()
+                defaultLoader.diskCache?.clear()
+            } catch (_: Exception) { }
+        }
+
         val searchCache = mutableMapOf<String, List<MovieItem>>()
         val posterCache = mutableMapOf<String, String>()
         val personPortraitCache = mutableMapOf<String, String>()
@@ -120,6 +133,7 @@ class CineverseRepository(context: Context) {
         val _lastSyncTime = MutableStateFlow("")
         val _refreshVersion = MutableStateFlow(0)
         val _searchHistory = MutableStateFlow<List<String>>(emptyList())
+        val _isLockedFolderUnlocked = MutableStateFlow(false)
 
         val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -130,6 +144,17 @@ class CineverseRepository(context: Context) {
         private var cachedAiModel: GenerativeModel? = null
         private var cachedPhase5: Phase5AiEngine? = null
         private var cachedPhase6: Phase6Engine? = null
+        @Volatile
+        private var cachedRepository: CineverseRepository? = null
+
+        fun getInstance(context: Context): CineverseRepository {
+            cachedRepository?.let { return it }
+            return synchronized(initLock) {
+                cachedRepository ?: CineverseRepository(context.applicationContext).also {
+                    cachedRepository = it
+                }
+            }
+        }
     }
 
     private val auth: FirebaseAuth? by lazy {
@@ -178,6 +203,54 @@ class CineverseRepository(context: Context) {
     val lastSyncTime: StateFlow<String> = _lastSyncTime.asStateFlow()
     val refreshVersion: StateFlow<Int> = _refreshVersion.asStateFlow()
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+    val isLockedFolderUnlocked: StateFlow<Boolean> = _isLockedFolderUnlocked.asStateFlow()
+
+    fun unlockLockedFolder() {
+        _isLockedFolderUnlocked.value = true
+    }
+
+    fun lockLockedFolder() {
+        _isLockedFolderUnlocked.value = false
+    }
+
+    fun setMovieLocked(movie: MovieItem, locked: Boolean) {
+        val safeId = movie.id.ifBlank { "title_${movie.title.hashCode()}" }
+        val current = _userLibrary.value.toMutableList()
+        val index = current.indexOfFirst {
+            it.id == safeId || it.id == movie.id || it.title.equals(movie.title, ignoreCase = true)
+        }
+        val updated = if (index >= 0) {
+            current[index].copy(isLocked = locked).also { current[index] = it }
+        } else {
+            val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                title = movie.title,
+                existingGenres = movie.genres,
+                synopsis = movie.synopsis,
+                director = movie.director,
+                mainCast = movie.mainCast,
+                contentType = movie.contentType
+            )
+            movie.copy(
+                id = safeId,
+                userStatus = movie.userStatus.ifBlank { "Watchlist" },
+                genres = resolvedGenres,
+                isLocked = locked
+            ).also { current.add(0, it) }
+        }
+        _userLibrary.value = current
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+        syncItemToFirestore(updated)
+    }
+
+    fun toggleMovieLocked(movie: MovieItem): Boolean {
+        val existing = _userLibrary.value.find {
+            it.id == movie.id || it.title.equals(movie.title, ignoreCase = true)
+        }
+        val nextLocked = !(existing?.isLocked ?: movie.isLocked)
+        setMovieLocked(existing ?: movie, nextLocked)
+        return nextLocked
+    }
 
     val phase5Engine: Phase5AiEngine
         get() {
@@ -585,6 +658,25 @@ class CineverseRepository(context: Context) {
         syncPlaylistsToFirestore()
     }
 
+    fun renamePlaylist(playlistId: String, newName: String, newDescription: String? = null): Boolean {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return false
+        val currentList = _playlists.value.toMutableList()
+        val index = currentList.indexOfFirst { it.id == playlistId }
+        if (index < 0) return false
+        val existing = currentList[index]
+        currentList[index] = existing.copy(
+            name = cleanName,
+            description = newDescription?.trim() ?: existing.description,
+            updatedAt = System.currentTimeMillis()
+        )
+        _playlists.value = currentList
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+        syncPlaylistsToFirestore()
+        return true
+    }
+
     private fun ensureMovieInLibraryIfNeeded(movie: MovieItem) {
         val safeId = movie.id.ifBlank { "title_${movie.title.hashCode()}" }
         val exists = _userLibrary.value.any {
@@ -883,10 +975,19 @@ class CineverseRepository(context: Context) {
                     val cSigColor = doc.getString("signatureColorHex") ?: "#54C8F5"
                     val cGenres = (doc.get("genres") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
                     val cCast = (doc.get("mainCast") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    val cLocked = doc.getBoolean("isLocked") ?: false
 
                     val idx = mergedLibrary.indexOfFirst { it.id == cTitleId || it.title.equals(cTitle, ignoreCase = true) }
                     if (idx >= 0) {
                         val local = mergedLibrary[idx]
+                        val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                            title = local.title.ifBlank { cTitle },
+                            existingGenres = local.genres.ifEmpty { cGenres },
+                            synopsis = local.synopsis,
+                            director = local.director.ifBlank { cDirector },
+                            mainCast = local.mainCast.ifEmpty { cCast },
+                            contentType = local.contentType.ifBlank { cType }
+                        )
                         mergedLibrary[idx] = local.copy(
                             userStatus = if (cLastWatched >= local.lastWatchedTimestamp) cStatus else local.userStatus.ifBlank { cStatus },
                             userRating = maxOf(local.userRating, cRating),
@@ -897,20 +998,31 @@ class CineverseRepository(context: Context) {
                             lastWatchedTimestamp = maxOf(local.lastWatchedTimestamp, cLastWatched),
                             director = local.director.ifBlank { cDirector },
                             composer = local.composer.ifBlank { cComposer },
-                            genres = local.genres.ifEmpty { cGenres },
-                            mainCast = local.mainCast.ifEmpty { cCast }
+                            genres = resolvedGenres,
+                            mainCast = local.mainCast.ifEmpty { cCast },
+                            isLocked = local.isLocked || cLocked
                         )
                     } else {
                         val catalogMatch = phase5Engine.verifiedCatalog.find {
                             it.id == cTitleId || it.title.equals(cTitle, ignoreCase = true)
                         }
+                        val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                            title = cTitle,
+                            existingGenres = catalogMatch?.genres?.ifEmpty { cGenres } ?: cGenres,
+                            synopsis = catalogMatch?.synopsis ?: "",
+                            director = cDirector.ifBlank { catalogMatch?.director ?: "" },
+                            mainCast = cCast.ifEmpty { catalogMatch?.mainCast ?: emptyList() },
+                            contentType = cType
+                        )
                         val reconstructed = catalogMatch?.copy(
                             userStatus = cStatus,
                             userRating = cRating,
                             userReview = cReview,
                             posterUrl = cPoster.ifBlank { catalogMatch.posterUrl },
                             rewatchCount = cRewatch,
-                            lastWatchedTimestamp = cLastWatched
+                            lastWatchedTimestamp = cLastWatched,
+                            genres = resolvedGenres,
+                            isLocked = cLocked
                         ) ?: MovieItem(
                             id = cTitleId,
                             title = cTitle,
@@ -920,7 +1032,7 @@ class CineverseRepository(context: Context) {
                             contentType = cType,
                             posterUrl = cPoster,
                             bannerUrl = cPoster,
-                            genres = cGenres.ifEmpty { listOf("Cinema") },
+                            genres = resolvedGenres,
                             director = cDirector,
                             mainCast = cCast,
                             composer = phase5Engine.resolveKnownComposer(cTitle, cComposer),
@@ -930,7 +1042,8 @@ class CineverseRepository(context: Context) {
                             rewatchCount = cRewatch,
                             lastWatchedTimestamp = cLastWatched,
                             signatureColorHex = cSigColor,
-                            isVerified = true
+                            isVerified = true,
+                            isLocked = cLocked
                         )
                         mergedLibrary.add(reconstructed)
                     }
@@ -1127,10 +1240,20 @@ class CineverseRepository(context: Context) {
                     val cSigColor = doc.getString("signatureColorHex") ?: "#54C8F5"
                     val cGenres = (doc.get("genres") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
                     val cCast = (doc.get("mainCast") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    val cLocked = doc.getBoolean("isLocked") ?: false
 
                     val baseItem = currentLocalMap[cTitleId]
                         ?: _userLibrary.value.find { it.title.equals(cTitle, ignoreCase = true) }
                         ?: phase5Engine.verifiedCatalog.find { it.id == cTitleId || it.title.equals(cTitle, ignoreCase = true) }
+
+                    val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                        title = cTitle,
+                        existingGenres = baseItem?.genres?.ifEmpty { cGenres } ?: cGenres,
+                        synopsis = baseItem?.synopsis ?: "",
+                        director = baseItem?.director?.ifBlank { cDirector } ?: cDirector,
+                        mainCast = baseItem?.mainCast?.ifEmpty { cCast } ?: cCast,
+                        contentType = baseItem?.contentType?.ifBlank { cType } ?: cType
+                    )
 
                     val syncedMovie = baseItem?.copy(
                         id = cTitleId,
@@ -1143,8 +1266,9 @@ class CineverseRepository(context: Context) {
                         lastWatchedTimestamp = cLastWatched,
                         director = baseItem.director.ifBlank { cDirector },
                         composer = baseItem.composer.ifBlank { cComposer },
-                        genres = baseItem.genres.ifEmpty { cGenres },
-                        mainCast = baseItem.mainCast.ifEmpty { cCast }
+                        genres = resolvedGenres,
+                        mainCast = baseItem.mainCast.ifEmpty { cCast },
+                        isLocked = cLocked
                     ) ?: MovieItem(
                         id = cTitleId,
                         title = cTitle,
@@ -1154,7 +1278,7 @@ class CineverseRepository(context: Context) {
                         contentType = cType,
                         posterUrl = cPoster,
                         bannerUrl = cPoster,
-                        genres = cGenres.ifEmpty { listOf("Cinema") },
+                        genres = resolvedGenres,
                         director = cDirector,
                         mainCast = cCast,
                         composer = phase5Engine.resolveKnownComposer(cTitle, cComposer),
@@ -1164,7 +1288,8 @@ class CineverseRepository(context: Context) {
                         rewatchCount = cRewatch,
                         lastWatchedTimestamp = cLastWatched,
                         signatureColorHex = cSigColor,
-                        isVerified = true
+                        isVerified = true,
+                        isLocked = cLocked
                     )
                     authoritativeLibrary.add(syncedMovie)
                 }
@@ -1271,6 +1396,7 @@ class CineverseRepository(context: Context) {
                 "genres" to movie.genres,
                 "mainCast" to movie.mainCast,
                 "signatureColorHex" to movie.signatureColorHex,
+                "isLocked" to movie.isLocked,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             docRef.set(data, SetOptions.merge()).awaitResult()
@@ -1327,11 +1453,22 @@ class CineverseRepository(context: Context) {
     fun addToWatchlist(movie: MovieItem) {
         val current = _userLibrary.value.toMutableList()
         val index = current.indexOfFirst { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+        val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+            title = movie.title,
+            existingGenres = movie.genres,
+            synopsis = movie.synopsis,
+            director = movie.director,
+            mainCast = movie.mainCast,
+            contentType = movie.contentType
+        )
+        val existingLocked = if (index >= 0) current[index].isLocked else movie.isLocked
         val updated = movie.copy(
             userStatus = "Watchlist",
             isUpcoming = false,
             rewatchCount = maxOf(1, movie.rewatchCount),
-            composer = phase5Engine.resolveKnownComposer(movie.title, movie.composer)
+            genres = resolvedGenres,
+            composer = phase5Engine.resolveKnownComposer(movie.title, movie.composer),
+            isLocked = existingLocked
         )
         if (index >= 0) {
             current[index] = updated
@@ -1361,6 +1498,14 @@ class CineverseRepository(context: Context) {
             existingItem != null && existingItem.userReview.isNotBlank() -> existingItem.userReview
             else -> movie.userReview
         }
+        val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+            title = movie.title,
+            existingGenres = movie.genres.ifEmpty { existingItem?.genres ?: emptyList() },
+            synopsis = movie.synopsis.ifBlank { existingItem?.synopsis ?: "" },
+            director = movie.director.ifBlank { existingItem?.director ?: "" },
+            mainCast = movie.mainCast.ifEmpty { existingItem?.mainCast ?: emptyList() },
+            contentType = movie.contentType
+        )
         val updated = movie.copy(
             id = safeTitleId,
             userStatus = "Watched",
@@ -1369,7 +1514,9 @@ class CineverseRepository(context: Context) {
             isUserReviewSpoiler = false,
             rewatchCount = maxOf(1, existingRewatches),
             lastWatchedTimestamp = now,
-            composer = phase5Engine.resolveKnownComposer(movie.title, movie.composer)
+            genres = resolvedGenres,
+            composer = phase5Engine.resolveKnownComposer(movie.title, movie.composer),
+            isLocked = existingItem?.isLocked ?: movie.isLocked
         )
         if (index >= 0) {
             current.removeAt(index)
@@ -1431,9 +1578,11 @@ class CineverseRepository(context: Context) {
     fun moveToDropped(movie: MovieItem) {
         val current = _userLibrary.value.toMutableList()
         val index = current.indexOfFirst { it.id == movie.id || it.title.equals(movie.title, ignoreCase = true) }
+        val existingLocked = if (index >= 0) current[index].isLocked else movie.isLocked
         val updated = movie.copy(
             userStatus = "Dropped",
             rewatchCount = maxOf(1, movie.rewatchCount),
+            isLocked = existingLocked,
             composer = phase5Engine.resolveKnownComposer(movie.title, movie.composer)
         )
         if (index >= 0) {
@@ -1507,6 +1656,69 @@ class CineverseRepository(context: Context) {
         syncHistoryToFirestore(historyRecord)
     }
 
+    /**
+     * Directly adjusts the rewatch count of a movie by [delta] (+1 or -1).
+     * Used by the Rewatched +/- controls to prevent or undo accidental rewatch button touches
+     * or quickly increment rewatches.
+     */
+    fun adjustRewatchCount(movieId: String, delta: Int) {
+        if (delta == 0) return
+        val current = _userLibrary.value.toMutableList()
+        val index = current.indexOfFirst { it.id == movieId || "title_${it.title.hashCode()}" == movieId }
+        if (index < 0) return
+        val movie = current[index]
+        if (delta > 0) {
+            val rating = if (movie.userRating > 0) movie.userRating else 8
+            logRewatch(
+                movie = movie,
+                sessionRating = rating,
+                sessionNotes = "Adjusted rewatch count (+1)"
+            )
+        } else {
+            val currentCount = movie.rewatchCount.coerceAtLeast(1)
+            val nextCount = (currentCount + delta).coerceAtLeast(1)
+            if (nextCount == currentCount) return
+            val updated = movie.copy(
+                userStatus = "Watched",
+                rewatchCount = nextCount
+            )
+            current[index] = updated
+            _userLibrary.value = current
+            _refreshVersion.value = _refreshVersion.value + 1
+
+            // Remove the most recent rewatch history & diary record for this title if present
+            val safeId = movie.id.ifBlank { "title_${movie.title.hashCode()}" }
+            val currentHist = _viewingHistory.value.toMutableList()
+            val histIdx = currentHist.indexOfFirst {
+                (it.titleId == safeId || it.movieTitle.equals(movie.title, ignoreCase = true)) &&
+                    it.rewatchSequence >= currentCount
+            }.let { idx ->
+                if (idx >= 0) idx else currentHist.indexOfFirst {
+                    it.titleId == safeId || it.movieTitle.equals(movie.title, ignoreCase = true)
+                }
+            }
+            if (histIdx >= 0) {
+                val removedHist = currentHist.removeAt(histIdx)
+                _viewingHistory.value = currentHist
+                deleteHistoryFromFirestore(removedHist.id)
+            }
+
+            val currentDiary = _diaryEntries.value.toMutableList()
+            val diaryIdx = currentDiary.indexOfFirst {
+                (it.titleId == safeId || it.movieTitle.equals(movie.title, ignoreCase = true)) &&
+                    (it.id.contains("_rewatch_", ignoreCase = true) || it.tags.any { tag -> tag.equals("Rewatch", ignoreCase = true) })
+            }
+            if (diaryIdx >= 0) {
+                val removedDiary = currentDiary.removeAt(diaryIdx)
+                _diaryEntries.value = currentDiary
+                deleteDiaryDocFromFirestore(removedDiary.id)
+            }
+
+            persistLocalVault()
+            syncItemToFirestore(updated)
+        }
+    }
+
     fun addDiaryEntry(entry: DiaryEntry) {
         val list = _diaryEntries.value.toMutableList()
         val existingIdx = list.indexOfFirst { it.id == entry.id }
@@ -1532,11 +1744,7 @@ class CineverseRepository(context: Context) {
         }
     }
 
-    fun deleteDiaryEntry(id: String) {
-        val list = _diaryEntries.value.filterNot { it.id == id }
-        _diaryEntries.value = list
-        persistLocalVault()
-
+    private fun deleteDiaryDocFromFirestore(id: String) {
         val uid = auth?.currentUser?.uid ?: return
         val firestore = db ?: return
         sharedScope.launch {
@@ -1546,6 +1754,102 @@ class CineverseRepository(context: Context) {
                 Log.w("CineverseRepo", "Error deleting diary from cloud: ${e.message}")
             }
         }
+    }
+
+    private fun deleteHistoryFromFirestore(historyId: String) {
+        if (historyId.isBlank()) return
+        val uid = auth?.currentUser?.uid ?: return
+        val firestore = db ?: return
+        sharedScope.launch {
+            try {
+                firestore.collection("users").document(uid).collection("history").document(historyId).delete()
+            } catch (e: Exception) {
+                Log.w("CineverseRepo", "Error deleting history from cloud: ${e.message}")
+            }
+        }
+    }
+
+    fun deleteDiaryEntry(id: String) {
+        val targetEntry = _diaryEntries.value.find { it.id == id }
+        val list = _diaryEntries.value.filterNot { it.id == id }
+        _diaryEntries.value = list
+
+        // If the deleted diary entry was a rewatch log, also remove its matching ViewingHistory
+        // record and decrement the movie's rewatchCount so Settings -> Rewatch Logs stays in sync.
+        if (targetEntry != null) {
+            val isRewatchEntry = targetEntry.id.contains("_rewatch_", ignoreCase = true) ||
+                targetEntry.tags.any { it.equals("Rewatch", ignoreCase = true) } ||
+                targetEntry.thoughts.contains("Rewatch", ignoreCase = true) ||
+                targetEntry.review.startsWith("Rewatch #", ignoreCase = true)
+
+            if (isRewatchEntry) {
+                val tsSuffix = targetEntry.id.substringAfterLast('_', "")
+                val seqFromTag = targetEntry.tags
+                    .firstOrNull { it.startsWith("#") }
+                    ?.removePrefix("#")
+                    ?.toIntOrNull()
+                    ?: Regex("_rewatch_(\\d+)_", RegexOption.IGNORE_CASE)
+                        .find(targetEntry.id)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.toIntOrNull()
+
+                val currentHist = _viewingHistory.value.toMutableList()
+                val matchesTitle: (ViewingHistory) -> Boolean = { hist ->
+                    (targetEntry.titleId.isNotBlank() && hist.titleId == targetEntry.titleId) ||
+                        (targetEntry.movieTitle.isNotBlank() && hist.movieTitle.equals(targetEntry.movieTitle, ignoreCase = true))
+                }
+
+                val histIdx = when {
+                    tsSuffix.length >= 10 && tsSuffix.all { it.isDigit() } -> {
+                        val exactTsIdx = currentHist.indexOfFirst { hist ->
+                            matchesTitle(hist) && hist.id.endsWith("_$tsSuffix")
+                        }
+                        if (exactTsIdx >= 0) exactTsIdx else -1
+                    }
+                    else -> -1
+                }.let { idx ->
+                    if (idx >= 0) idx
+                    else if (seqFromTag != null) {
+                        currentHist.indexOfFirst { hist -> matchesTitle(hist) && hist.rewatchSequence == seqFromTag }
+                    } else -1
+                }.let { idx ->
+                    if (idx >= 0) idx
+                    else if (targetEntry.entryDate.isNotBlank()) {
+                        currentHist.indexOfFirst { hist -> matchesTitle(hist) && hist.watchDate == targetEntry.entryDate }
+                    } else -1
+                }.let { idx ->
+                    if (idx >= 0) idx else currentHist.indexOfFirst(matchesTitle)
+                }
+
+                if (histIdx >= 0) {
+                    val removedHist = currentHist.removeAt(histIdx)
+                    _viewingHistory.value = currentHist
+                    deleteHistoryFromFirestore(removedHist.id)
+                }
+
+                // Also decrement the movie's rewatchCount in userLibrary (minimum 1)
+                val currentLib = _userLibrary.value.toMutableList()
+                val movieIdx = currentLib.indexOfFirst { movie ->
+                    (targetEntry.titleId.isNotBlank() &&
+                        (movie.id == targetEntry.titleId || "title_${movie.title.hashCode()}" == targetEntry.titleId)) ||
+                        (targetEntry.movieTitle.isNotBlank() && movie.title.equals(targetEntry.movieTitle, ignoreCase = true))
+                }
+                if (movieIdx >= 0) {
+                    val movie = currentLib[movieIdx]
+                    if (movie.rewatchCount > 1) {
+                        val updatedMovie = movie.copy(rewatchCount = (movie.rewatchCount - 1).coerceAtLeast(1))
+                        currentLib[movieIdx] = updatedMovie
+                        _userLibrary.value = currentLib
+                        syncItemToFirestore(updatedMovie)
+                    }
+                }
+                _refreshVersion.value = _refreshVersion.value + 1
+            }
+        }
+
+        persistLocalVault()
+        deleteDiaryDocFromFirestore(id)
     }
 
     fun updateStatus(movieId: String, newStatus: String) {
@@ -1615,6 +1919,222 @@ class CineverseRepository(context: Context) {
             }
             syncPlaylistsToFirestore()
         }
+    }
+
+    /**
+     * Reorders a movie in the user's library from its current spot to the spot of [toMovieId]
+     * and persists the new custom order immediately.
+     */
+    fun moveLibraryItem(fromMovieId: String, toMovieId: String) {
+        if (fromMovieId == toMovieId) return
+        val current = _userLibrary.value.toMutableList()
+        val fromIdx = current.indexOfFirst { it.id == fromMovieId }
+        val toIdx = current.indexOfFirst { it.id == toMovieId }
+        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return
+        val item = current.removeAt(fromIdx)
+        current.add(toIdx, item)
+        _userLibrary.value = current
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+    }
+
+    /**
+     * Moves [movieId] by [stepDelta] positions within the visible list (or full library) and persists.
+     */
+    fun moveLibraryItemByStep(movieId: String, stepDelta: Int, visibleMovieIds: List<String>? = null) {
+        if (stepDelta == 0) return
+        val ids = visibleMovieIds ?: _userLibrary.value.map { it.id }
+        val curVisibleIdx = ids.indexOf(movieId)
+        if (curVisibleIdx < 0) return
+        val targetVisibleIdx = (curVisibleIdx + stepDelta).coerceIn(0, ids.lastIndex)
+        if (targetVisibleIdx == curVisibleIdx) return
+        moveLibraryItem(movieId, ids[targetVisibleIdx])
+    }
+
+    /**
+     * When multiple movies are selected via checkboxes and the user holds on [anchorMovieId],
+     * gathers all [selectedMovieIds] into a contiguous block right at [anchorMovieId]'s position
+     * so they move together under the user's finger.
+     */
+    fun gatherSelectedLibraryItemsToAnchor(anchorMovieId: String, selectedMovieIds: Set<String>) {
+        val movingIds = if (selectedMovieIds.isNotEmpty()) selectedMovieIds + anchorMovieId else setOf(anchorMovieId)
+        if (movingIds.size <= 1) return
+        val current = _userLibrary.value
+        val anchorItem = current.find { it.id == anchorMovieId } ?: return
+        val selectedItems = current.filter { it.id in movingIds }
+        if (selectedItems.size <= 1) return
+
+        // Put the held anchor item first in the gathered bundle followed by the other selected items in their relative order
+        val orderedBundle = listOf(anchorItem) + selectedItems.filter { it.id != anchorMovieId }
+        val result = mutableListOf<MovieItem>()
+        var inserted = false
+        for (item in current) {
+            if (item.id == anchorMovieId) {
+                result.addAll(orderedBundle)
+                inserted = true
+            } else if (item.id !in movingIds) {
+                result.add(item)
+            }
+        }
+        if (!inserted) {
+            result.addAll(orderedBundle)
+        }
+        if (result != current) {
+            _userLibrary.value = result
+            _refreshVersion.value = _refreshVersion.value + 1
+            persistLocalVault()
+        }
+    }
+
+    /**
+     * Moves either a single movie ([anchorMovieId]) or the entire gathered block of [selectedMovieIds]
+     * by [stepDelta] positions in the list and persists immediately.
+     */
+    fun moveLibraryItemsByStep(
+        anchorMovieId: String,
+        selectedMovieIds: Set<String>,
+        stepDelta: Int,
+        visibleMovieIds: List<String>? = null
+    ) {
+        if (stepDelta == 0) return
+        val movingIds = if (selectedMovieIds.isNotEmpty() && (anchorMovieId in selectedMovieIds || selectedMovieIds.size > 1)) {
+            selectedMovieIds + anchorMovieId
+        } else {
+            setOf(anchorMovieId)
+        }
+        if (movingIds.size <= 1) {
+            moveLibraryItemByStep(anchorMovieId, stepDelta, visibleMovieIds)
+            return
+        }
+
+        // First ensure the selected items are gathered together at the anchor
+        gatherSelectedLibraryItemsToAnchor(anchorMovieId, movingIds)
+
+        val current = _userLibrary.value
+        val bundle = current.filter { it.id in movingIds }
+        val remaining = current.filterNot { it.id in movingIds }.toMutableList()
+        if (bundle.isEmpty() || remaining.isEmpty()) return
+
+        val firstBundleIdxInFull = current.indexOfFirst { it.id in movingIds }.coerceAtLeast(0)
+        // Count how many non-moving items were before the bundle
+        val nonMovingBeforeCount = current.take(firstBundleIdxInFull).count { it.id !in movingIds }
+        val targetInsertIdx = (nonMovingBeforeCount + stepDelta).coerceIn(0, remaining.size)
+        if (targetInsertIdx == nonMovingBeforeCount) return
+
+        remaining.addAll(targetInsertIdx, bundle)
+        _userLibrary.value = remaining
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+    }
+
+    /**
+     * Reorders a diary entry from [fromEntryId] to the spot of [toEntryId] and persists.
+     */
+    fun moveDiaryEntry(fromEntryId: String, toEntryId: String) {
+        if (fromEntryId == toEntryId) return
+        val current = _diaryEntries.value.toMutableList()
+        val fromIdx = current.indexOfFirst { it.id == fromEntryId }
+        val toIdx = current.indexOfFirst { it.id == toEntryId }
+        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return
+        val item = current.removeAt(fromIdx)
+        current.add(toIdx, item)
+        _diaryEntries.value = current
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+    }
+
+    /**
+     * Moves a diary entry by [stepDelta] positions within the visible diary entries and persists.
+     */
+    fun moveDiaryEntryByStep(entryId: String, stepDelta: Int, visibleEntryIds: List<String>? = null) {
+        if (stepDelta == 0) return
+        val ids = visibleEntryIds ?: _diaryEntries.value.map { it.id }
+        val curIdx = ids.indexOf(entryId)
+        if (curIdx < 0) return
+        val targetIdx = (curIdx + stepDelta).coerceIn(0, ids.lastIndex)
+        if (targetIdx == curIdx) return
+        moveDiaryEntry(entryId, ids[targetIdx])
+    }
+
+    /**
+     * Reorders a movie inside a custom Playlist folder from [fromMovieId] to [toMovieId] and persists.
+     */
+    fun movePlaylistMovie(playlistId: String, fromMovieId: String, toMovieId: String) {
+        if (fromMovieId == toMovieId) return
+        _playlists.value = _playlists.value.map { pl ->
+            if (pl.id == playlistId) {
+                val ids = pl.movieIds.toMutableList()
+                val fromIdx = ids.indexOfFirst { it == fromMovieId || it == "title_${fromMovieId.hashCode()}" }
+                val toIdx = ids.indexOfFirst { it == toMovieId || it == "title_${toMovieId.hashCode()}" }
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                    val moved = ids.removeAt(fromIdx)
+                    ids.add(toIdx, moved)
+                    pl.copy(movieIds = ids, updatedAt = System.currentTimeMillis())
+                } else {
+                    pl
+                }
+            } else {
+                pl
+            }
+        }
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+        syncPlaylistsToFirestore()
+    }
+
+    /**
+     * Gathers multiple selected movies in a Playlist folder to [anchorMovieId] and moves them by [stepDelta].
+     */
+    fun movePlaylistMoviesByStep(
+        playlistId: String,
+        anchorMovieId: String,
+        selectedMovieIds: Set<String>,
+        stepDelta: Int
+    ) {
+        val movingIds = if (selectedMovieIds.isNotEmpty() && (anchorMovieId in selectedMovieIds || selectedMovieIds.size > 1)) {
+            selectedMovieIds + anchorMovieId
+        } else {
+            setOf(anchorMovieId)
+        }
+        _playlists.value = _playlists.value.map { pl ->
+            if (pl.id != playlistId) {
+                pl
+            } else {
+                val ids = pl.movieIds
+                val bundle = ids.filter { it in movingIds }
+                val remaining = ids.filterNot { it in movingIds }.toMutableList()
+                if (bundle.isEmpty()) {
+                    pl
+                } else if (stepDelta == 0) {
+                    // Gather only
+                    val orderedBundle = listOfNotNull(bundle.find { it == anchorMovieId }) + bundle.filter { it != anchorMovieId }
+                    val gathered = mutableListOf<String>()
+                    var inserted = false
+                    for (id in ids) {
+                        if (id == anchorMovieId) {
+                            gathered.addAll(orderedBundle)
+                            inserted = true
+                        } else if (id !in movingIds) {
+                            gathered.add(id)
+                        }
+                    }
+                    if (!inserted) gathered.addAll(orderedBundle)
+                    pl.copy(movieIds = gathered, updatedAt = System.currentTimeMillis())
+                } else if (remaining.isEmpty()) {
+                    pl
+                } else {
+                    val orderedBundle = listOfNotNull(bundle.find { it == anchorMovieId }) + bundle.filter { it != anchorMovieId }
+                    val firstIdx = ids.indexOfFirst { it in movingIds }.coerceAtLeast(0)
+                    val nonMovingBefore = ids.take(firstIdx).count { it !in movingIds }
+                    val targetIdx = (nonMovingBefore + stepDelta).coerceIn(0, remaining.size)
+                    remaining.addAll(targetIdx, orderedBundle)
+                    pl.copy(movieIds = remaining, updatedAt = System.currentTimeMillis())
+                }
+            }
+        }
+        _refreshVersion.value = _refreshVersion.value + 1
+        persistLocalVault()
+        syncPlaylistsToFirestore()
     }
 
     private fun syncItemToFirestore(movie: MovieItem) {
@@ -2201,9 +2721,146 @@ class CineverseRepository(context: Context) {
         return if (trimmed.startsWith("https://")) trimmed else ""
     }
 
+    /**
+     * Rejects non-poster imagery (SVGs, logos, flags, maps, actor festival/headshot photos)
+     * that Wikimedia or generic search fallbacks can accidentally return.
+     */
+    internal fun isLikelyBadPosterUrl(url: String): Boolean {
+        val clean = sanitizePosterUrl(url).lowercase(Locale.US)
+        if (clean.isBlank()) return true
+        val badTokens = listOf(
+            ".svg",
+            "flag_of_",
+            "map_of_",
+            "commons-logo",
+            "wikipedia-logo",
+            "wikiquote",
+            "no_image",
+            "no-image",
+            "placeholder",
+            "default_avatar",
+            "cannes_",
+            "berlinale_",
+            "comic_con",
+            "sag_awards",
+            "golden_globes",
+            "tiff_",
+            "_by_glenn_francis",
+            "_premiere",
+            "red_carpet",
+            "headshot",
+            "signature_",
+            "coat_of_arms",
+            "emblem_of_",
+            "festival_",
+            "ceremony_",
+            "portrait_of_",
+            "statue_of_",
+            "building_",
+            "screenshot"
+        )
+        if (badTokens.any { clean.contains(it) }) return true
+        // Wikimedia Commons almost never hosts copyrighted theatrical posters (those live under /wikipedia/en/).
+        // Reject Wikimedia Commons images unless the filename explicitly confirms it is a movie poster.
+        if (clean.contains("upload.wikimedia.org/wikipedia/commons/") &&
+            !clean.contains("poster")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    internal fun isTrustedPosterHost(url: String): Boolean {
+        val clean = sanitizePosterUrl(url).lowercase(Locale.US)
+        if (clean.isBlank() || isLikelyBadPosterUrl(clean)) return false
+        return clean.contains("m.media-amazon.com/") ||
+            clean.contains("ia.media-imdb.com/") ||
+            clean.contains("mzstatic.com/") ||
+            clean.contains("image.tmdb.org/") ||
+            clean.contains("upload.wikimedia.org/wikipedia/en/") ||
+            clean.contains("static.tvmaze.com/") ||
+            clean.contains("media.kitsu.app/") ||
+            clean.contains("media.kitsu.io/")
+    }
+
+    /**
+     * Strict title relevance matcher used by all poster resolvers so unrelated internet images
+     * (random actors, buildings, unrelated movies) can never overwrite a title's poster.
+     */
+    internal fun isTitleRelevantMatch(queryTitle: String, candidateTitle: String): Boolean {
+        fun normalize(s: String): String = s.lowercase(Locale.US)
+            .replace(Regex("\\(\\d{4}[^)]*\\)"), " ")
+            .replace(Regex("\\((film|movie|tv series|television series|miniseries|anime)\\)"), " ")
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\b(the|a|an)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        val qNorm = normalize(queryTitle)
+        val cNorm = normalize(candidateTitle)
+        if (qNorm.isBlank() || cNorm.isBlank()) return false
+        if (qNorm == cNorm) return true
+
+        // Preserve sequel number integrity (e.g., "Ted 2" should not match "Ted", and "Dune" shouldn't match "Dune 2")
+        val qNums = Regex("\\b\\d+\\b").findAll(qNorm).map { it.value }.toSet()
+        val cNums = Regex("\\b\\d+\\b").findAll(cNorm).map { it.value }.toSet()
+        if (qNums != cNums && (qNums.isNotEmpty() || cNums.isNotEmpty())) {
+            val qHasYearOnly = qNums.all { it.length == 4 }
+            val cHasYearOnly = cNums.all { it.length == 4 }
+            if (!qHasYearOnly || !cHasYearOnly) return false
+        }
+
+        val qTokens = qNorm.split(" ").filter { it.isNotBlank() }
+        val cTokens = cNorm.split(" ").filter { it.isNotBlank() }
+        if (qTokens.isEmpty() || cTokens.isEmpty()) return false
+
+        // For single-word titles (like "Ted", "Up", "Her", "Dune", "Primer"), require strict exact word match
+        // so "Up" never matches "Up Close", "Her" never matches "Hereditary", and "Ted" never matches "Ted Lasso".
+        if (qTokens.size == 1) {
+            return cTokens.size == 1 && cTokens.first() == qTokens.first()
+        }
+
+        val common = qTokens.count { it in cTokens }
+        val qRecall = common.toDouble() / qTokens.size.toDouble()
+        val cPrecision = common.toDouble() / cTokens.size.toDouble()
+        return (qRecall >= 0.80 && cPrecision >= 0.60) ||
+            (cNorm.contains(qNorm) && qNorm.length.toDouble() / cNorm.length.toDouble() >= 0.65)
+    }
+
+    /**
+     * Returns true ONLY when the server definitively reports the image is gone (404/410/403) or non-image HTML.
+     * Transient timeouts, offline startup, or HTTP 429 throttling return false so valid posters are NOT corrupted!
+     */
+    private fun isPosterDefinitivelyBroken(url: String): Boolean {
+        val clean = sanitizePosterUrl(url)
+        if (clean.isBlank() || isLikelyBadPosterUrl(clean)) return true
+        return try {
+            val headReq = Request.Builder()
+                .url(clean)
+                .head()
+                .header("User-Agent", "Cineverse/2.0 (https://cineverse.app; contact@cineverse.app) Android")
+                .header("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
+                .build()
+            httpClient.newCall(headReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+                    return ct.isNotBlank() && !ct.startsWith("image/") && !ct.contains("octet-stream")
+                }
+                if (resp.code == 404 || resp.code == 410) {
+                    failedPosterUrls.add(clean)
+                    return true
+                }
+                // 403 / 405 / 429 / 5xx can be HEAD restrictions or rate-limiting — do NOT mark broken blindly
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun verifyPosterReachable(url: String): Boolean {
         val clean = sanitizePosterUrl(url)
-        if (clean.isBlank() || clean in failedPosterUrls) return false
+        if (clean.isBlank() || clean in failedPosterUrls || isLikelyBadPosterUrl(clean)) return false
         try {
             val headReq = Request.Builder()
                 .url(clean)
@@ -2213,12 +2870,12 @@ class CineverseRepository(context: Context) {
                 .build()
             httpClient.newCall(headReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
                     if (ct.isBlank() || ct.startsWith("image/") || ct.contains("octet-stream")) {
                         return true
                     }
                 }
-                if (resp.code == 403 || resp.code == 404 || resp.code == 410) {
+                if (resp.code == 404 || resp.code == 410) {
                     failedPosterUrls.add(clean)
                     return false
                 }
@@ -2233,10 +2890,10 @@ class CineverseRepository(context: Context) {
                 .header("Range", "bytes=0-1023")
                 .build()
             httpClient.newCall(getReq).execute().use { resp ->
-                val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
                 val ok = (resp.isSuccessful || resp.code == 206) &&
                     (ct.isBlank() || ct.startsWith("image/") || ct.contains("octet-stream"))
-                if (!ok) failedPosterUrls.add(clean)
+                if (!ok && (resp.code == 404 || resp.code == 410)) failedPosterUrls.add(clean)
                 ok
             }
         } catch (_: Exception) {
@@ -2247,13 +2904,13 @@ class CineverseRepository(context: Context) {
     private fun fetchImdbSuggestionPoster(title: String, releaseYear: Int): String {
         val clean = title.trim()
         if (clean.isBlank()) return ""
-        val firstAlpha = clean.lowercase().firstOrNull { it in 'a'..'z' || it in '0'..'9' } ?: 'a'
-        val cleanSlug = clean.lowercase()
+        val firstAlpha = clean.lowercase(Locale.US).firstOrNull { it in 'a'..'z' || it in '0'..'9' } ?: 'a'
+        val cleanSlug = clean.lowercase(Locale.US)
             .replace(Regex("[^a-z0-9\\s]"), " ")
             .trim()
             .replace(Regex("\\s+"), "_")
         val encoded = try { URLEncoder.encode(cleanSlug, "UTF-8") } catch (_: Exception) { cleanSlug }
-        val encodedSpaced = try { URLEncoder.encode(clean.lowercase(), "UTF-8") } catch (_: Exception) { encoded }
+        val encodedSpaced = try { URLEncoder.encode(clean.lowercase(Locale.US), "UTF-8") } catch (_: Exception) { encoded }
 
         val endpoints = listOf(
             "https://v3.sg.media-imdb.com/suggestion/$firstAlpha/$encoded.json",
@@ -2275,30 +2932,48 @@ class CineverseRepository(context: Context) {
                     var bestUrl = ""
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
+                        // Strictly accept IMDb title IDs ("tt...") — reject actor/person profiles ("nm...")
+                        val imdbId = obj.optString("id", "")
+                        if (!imdbId.startsWith("tt", ignoreCase = true)) continue
+
                         val imgObj = obj.optJSONObject("i") ?: continue
+                        // Reject wide landscape production stills / banners (true movie posters are portrait or near-square)
+                        val imgW = imgObj.optInt("width", 0)
+                        val imgH = imgObj.optInt("height", 0)
+                        if (imgW > 0 && imgH > 0 && imgW > imgH * 1.15f) continue
+
                         val rawImg = sanitizePosterUrl(imgObj.optString("imageUrl", ""))
-                        if (rawImg.isBlank() || rawImg in failedPosterUrls) continue
+                        if (rawImg.isBlank() || rawImg in failedPosterUrls || isLikelyBadPosterUrl(rawImg)) continue
 
                         val candidateTitle = obj.optString("l", "")
-                        val qType = (obj.optString("q", "") + " " + obj.optString("qid", "")).lowercase()
+                        if (!isTitleRelevantMatch(clean, candidateTitle)) continue
+
+                        val qType = (obj.optString("q", "") + " " + obj.optString("qid", "")).lowercase(Locale.US)
                         val candYear = obj.optInt("y", 0)
 
                         var score = 0
                         if (candidateTitle.equals(clean, ignoreCase = true)) score += 100
-                        else if (candidateTitle.contains(clean, ignoreCase = true)) score += 45
-                        if (qType.contains("feature") || qType.contains("movie") || qType.contains("tv")) score += 40
+                        else score += 55
+
+                        if (qType.contains("feature") || qType.contains("movie") || qType.contains("tv") || qType.contains("mini")) {
+                            score += 40
+                        } else if (qType.contains("video game") || qType.contains("podcast") || qType.contains("music video")) {
+                            score -= 90
+                        }
+
                         if (releaseYear in 1900..2030 && candYear > 0) {
                             val diff = kotlin.math.abs(candYear - releaseYear)
-                            if (diff == 0) score += 60
-                            else if (diff == 1) score += 25
-                            else if (diff > 5) score -= 25
+                            if (diff == 0) score += 65
+                            else if (diff == 1) score += 30
+                            else if (diff == 2) score += 5
+                            else score -= 65
                         }
                         if (score > bestScore) {
                             bestScore = score
                             bestUrl = rawImg
                         }
                     }
-                    if (bestUrl.isNotBlank()) {
+                    if (bestUrl.isNotBlank() && bestScore >= 80) {
                         val sized = if (bestUrl.contains("._V1_.jpg")) {
                             bestUrl.replace("._V1_.jpg", "._V1_QL80_UX600_.jpg")
                         } else bestUrl
@@ -2316,7 +2991,8 @@ class CineverseRepository(context: Context) {
         title: String,
         releaseYear: Int = 2024,
         currentUrl: String = "",
-        failedUrl: String = ""
+        failedUrl: String = "",
+        contentType: String = "Movie"
     ): String = withContext(Dispatchers.IO) {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return@withContext ""
@@ -2326,7 +3002,7 @@ class CineverseRepository(context: Context) {
             failedPosterUrls.add(cleanFailed)
         }
 
-        val cacheKey = "${cleanTitle.lowercase()}_$releaseYear"
+        val cacheKey = "${cleanTitle.lowercase(Locale.US)}_$releaseYear"
         if (cleanFailed.isNotBlank() && posterCache[cacheKey] == cleanFailed) {
             posterCache.remove(cacheKey)
         }
@@ -2335,6 +3011,7 @@ class CineverseRepository(context: Context) {
         if (sanitizedCurrent.isNotBlank() &&
             sanitizedCurrent != cleanFailed &&
             sanitizedCurrent !in failedPosterUrls &&
+            !isLikelyBadPosterUrl(sanitizedCurrent) &&
             verifyPosterReachable(sanitizedCurrent)
         ) {
             posterCache[cacheKey] = sanitizedCurrent
@@ -2342,60 +3019,75 @@ class CineverseRepository(context: Context) {
         }
 
         posterCache[cacheKey]?.let { cached ->
-            if (cached.isNotBlank() && cached != cleanFailed && cached !in failedPosterUrls) {
+            if (cached.isNotBlank() && cached != cleanFailed && cached !in failedPosterUrls && !isLikelyBadPosterUrl(cached)) {
                 return@withContext cached
             }
         }
 
-        // 1. Check landmark / verified catalog ONLY if verified reachable and not previously failed
-        val catalogUrl = (findLandmarkMatch(cleanTitle.lowercase())?.posterUrl
+        // 1. Check landmark / verified catalog first (authoritative official studio posters)
+        val catalogUrl = (findLandmarkMatch(cleanTitle.lowercase(Locale.US))?.posterUrl
             ?: phase5Engine.verifiedCatalog.find { it.title.equals(cleanTitle, ignoreCase = true) }?.posterUrl)
             ?.let { sanitizePosterUrl(it) }
             .orEmpty()
         if (catalogUrl.isNotBlank() &&
             catalogUrl != cleanFailed &&
             catalogUrl !in failedPosterUrls &&
-            verifyPosterReachable(catalogUrl)
+            !isLikelyBadPosterUrl(catalogUrl) &&
+            !isPosterDefinitivelyBroken(catalogUrl)
         ) {
             posterCache[cacheKey] = catalogUrl
             return@withContext catalogUrl
         }
 
-        // 2. IMDb Public Suggestion API (High-res Amazon CDN studio posters for any title)
+        // 2. IMDb Public Suggestion API (High-res Amazon CDN studio posters, strictly title + tt-ID matched)
         val imdbPoster = fetchImdbSuggestionPoster(cleanTitle, releaseYear)
         if (imdbPoster.isNotBlank()) {
             posterCache[cacheKey] = imdbPoster
             return@withContext imdbPoster
         }
 
-        // 3. Wikipedia REST Exact & Search + MediaWiki pageimages
-        val wikiPoster = fetchWikipediaMoviePoster(cleanTitle, releaseYear)
-        if (wikiPoster.isNotBlank() && wikiPoster != cleanFailed && wikiPoster !in failedPosterUrls) {
-            posterCache[cacheKey] = wikiPoster
-            return@withContext wikiPoster
-        }
-
-        // 4. Apple iTunes Movie & TV artwork fallback
+        // 3. Apple iTunes Movie & TV official artwork (strictly title + release year matched)
         val encoded = try { URLEncoder.encode(cleanTitle, "UTF-8") } catch (_: Exception) { cleanTitle }
         for (mediaType in listOf("movie", "tvShow")) {
             try {
                 val itunesReq = Request.Builder()
-                    .url("https://itunes.apple.com/search?term=$encoded&media=$mediaType&limit=5")
+                    .url("https://itunes.apple.com/search?term=$encoded&media=$mediaType&limit=8")
                     .header("User-Agent", "Cineverse/2.0 (Android)")
                     .build()
                 httpClient.newCall(itunesReq).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val results = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")
                         if (results != null) {
+                            var bestArt = ""
+                            var bestScore = Int.MIN_VALUE
                             for (i in 0 until results.length()) {
                                 val obj = results.getJSONObject(i)
+                                val candName = obj.optString("trackName", "")
+                                    .ifBlank { obj.optString("collectionName", "") }
+                                if (!isTitleRelevantMatch(cleanTitle, candName)) continue
+
                                 val art = sanitizePosterUrl(
                                     obj.optString("artworkUrl100", "").replace("100x100bb", "600x600bb")
                                 )
-                                if (art.isNotBlank() && art != cleanFailed && art !in failedPosterUrls && verifyPosterReachable(art)) {
-                                    posterCache[cacheKey] = art
-                                    return@withContext art
+                                if (art.isBlank() || art == cleanFailed || art in failedPosterUrls || isLikelyBadPosterUrl(art)) continue
+
+                                var score = if (candName.equals(cleanTitle, ignoreCase = true)) 100 else 60
+                                val relDate = obj.optString("releaseDate", "")
+                                val candYear = if (relDate.length >= 4) relDate.substring(0, 4).toIntOrNull() ?: 0 else 0
+                                if (releaseYear in 1900..2030 && candYear > 0) {
+                                    val diff = kotlin.math.abs(candYear - releaseYear)
+                                    if (diff == 0) score += 50
+                                    else if (diff == 1) score += 25
+                                    else if (diff > 4) score -= 40
                                 }
+                                if (score > bestScore) {
+                                    bestScore = score
+                                    bestArt = art
+                                }
+                            }
+                            if (bestArt.isNotBlank() && bestScore >= 55 && verifyPosterReachable(bestArt)) {
+                                posterCache[cacheKey] = bestArt
+                                return@withContext bestArt
                             }
                         }
                     }
@@ -2403,44 +3095,73 @@ class CineverseRepository(context: Context) {
             } catch (_: Exception) { }
         }
 
-        // 5. TVMaze series artwork fallback
-        try {
-            val tvReq = Request.Builder()
-                .url("https://api.tvmaze.com/singlesearch/shows?q=$encoded")
-                .header("User-Agent", "Cineverse/2.0 (Android)")
-                .build()
-            httpClient.newCall(tvReq).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val imageObj = JSONObject(resp.body?.string().orEmpty()).optJSONObject("image")
-                    val tvPoster = sanitizePosterUrl(imageObj?.optString("original") ?: imageObj?.optString("medium") ?: "")
-                    if (tvPoster.isNotBlank() && tvPoster != cleanFailed && tvPoster !in failedPosterUrls && verifyPosterReachable(tvPoster)) {
-                        posterCache[cacheKey] = tvPoster
-                        return@withContext tvPoster
-                    }
-                }
-            }
-        } catch (_: Exception) { }
+        // 4. Wikipedia REST Exact & Title-Verified Film Summary
+        val wikiPoster = fetchWikipediaMoviePoster(cleanTitle, releaseYear)
+        if (wikiPoster.isNotBlank() && wikiPoster != cleanFailed && wikiPoster !in failedPosterUrls && !isLikelyBadPosterUrl(wikiPoster)) {
+            posterCache[cacheKey] = wikiPoster
+            return@withContext wikiPoster
+        }
 
-        // 6. Kitsu anime poster fallback
-        try {
-            val kitsuReq = Request.Builder()
-                .url("https://kitsu.io/api/edge/anime?filter[text]=$encoded&page[limit]=1")
-                .header("User-Agent", "Cineverse/2.0 (Android)")
-                .build()
-            httpClient.newCall(kitsuReq).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val data = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
-                    if (data != null && data.length() > 0) {
-                        val posterObj = data.getJSONObject(0).optJSONObject("attributes")?.optJSONObject("posterImage")
-                        val kPoster = sanitizePosterUrl(posterObj?.optString("large") ?: posterObj?.optString("original") ?: "")
-                        if (kPoster.isNotBlank() && kPoster != cleanFailed && kPoster !in failedPosterUrls && verifyPosterReachable(kPoster)) {
-                            posterCache[cacheKey] = kPoster
-                            return@withContext kPoster
+        // 5. TVMaze series artwork fallback (strictly for TV / Web Series — never for feature Movies)
+        val isSeriesType = contentType.contains("Series", ignoreCase = true) ||
+            contentType.contains("TV", ignoreCase = true) ||
+            contentType.contains("Show", ignoreCase = true)
+        if (isSeriesType) {
+            try {
+                val tvReq = Request.Builder()
+                    .url("https://api.tvmaze.com/singlesearch/shows?q=$encoded")
+                    .header("User-Agent", "Cineverse/2.0 (Android)")
+                    .build()
+                httpClient.newCall(tvReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val root = JSONObject(resp.body?.string().orEmpty())
+                        val showName = root.optString("name", "")
+                        if (isTitleRelevantMatch(cleanTitle, showName)) {
+                            val imageObj = root.optJSONObject("image")
+                            val tvPoster = sanitizePosterUrl(imageObj?.optString("original") ?: imageObj?.optString("medium") ?: "")
+                            if (tvPoster.isNotBlank() && tvPoster != cleanFailed && tvPoster !in failedPosterUrls && verifyPosterReachable(tvPoster)) {
+                                posterCache[cacheKey] = tvPoster
+                                return@withContext tvPoster
+                            }
                         }
                     }
                 }
-            }
-        } catch (_: Exception) { }
+            } catch (_: Exception) { }
+        }
+
+        // 6. Kitsu anime poster fallback (strictly for Anime — never for live-action Movies)
+        if (contentType.contains("Anime", ignoreCase = true)) {
+            try {
+                val kitsuReq = Request.Builder()
+                    .url("https://kitsu.io/api/edge/anime?filter[text]=$encoded&page[limit]=3")
+                    .header("User-Agent", "Cineverse/2.0 (Android)")
+                    .build()
+                httpClient.newCall(kitsuReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val data = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data")
+                        if (data != null) {
+                            for (i in 0 until data.length()) {
+                                val attrs = data.getJSONObject(i).optJSONObject("attributes") ?: continue
+                                val titlesObj = attrs.optJSONObject("titles")
+                                val candidates = listOf(
+                                    attrs.optString("canonicalTitle", ""),
+                                    titlesObj?.optString("en", "").orEmpty(),
+                                    titlesObj?.optString("en_jp", "").orEmpty()
+                                ).filter { it.isNotBlank() }
+                                if (candidates.none { isTitleRelevantMatch(cleanTitle, it) }) continue
+
+                                val posterObj = attrs.optJSONObject("posterImage")
+                                val kPoster = sanitizePosterUrl(posterObj?.optString("large") ?: posterObj?.optString("original") ?: "")
+                                if (kPoster.isNotBlank() && kPoster != cleanFailed && kPoster !in failedPosterUrls && verifyPosterReachable(kPoster)) {
+                                    posterCache[cacheKey] = kPoster
+                                    return@withContext kPoster
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+        }
 
         ""
     }
@@ -2494,46 +3215,383 @@ class CineverseRepository(context: Context) {
         healed
     }
 
-    suspend fun backfillMissingPosters() = withContext(Dispatchers.IO) {
+    private fun fetchLiveGenresAndSynopsis(title: String, releaseYear: Int, contentType: String): Pair<List<String>, String> {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return emptyList<String>() to ""
+        val encoded = try { URLEncoder.encode(cleanTitle, "UTF-8") } catch (_: Exception) { cleanTitle }
+
+        // 1. Apple iTunes lookup for exact official primaryGenreName and longDescription
+        val mediaType = if (contentType.contains("Series", true) || contentType.contains("TV", true)) "tvShow" else "movie"
+        try {
+            val req = Request.Builder()
+                .url("https://itunes.apple.com/search?term=$encoded&media=$mediaType&limit=5")
+                .header("User-Agent", "Cineverse/2.0 (Android)")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val results = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")
+                    if (results != null) {
+                        for (i in 0 until results.length()) {
+                            val obj = results.getJSONObject(i)
+                            val candidate = obj.optString("trackName", obj.optString("collectionName", "")).trim()
+                            if (candidate.equals(cleanTitle, ignoreCase = true) ||
+                                candidate.startsWith(cleanTitle, ignoreCase = true)
+                            ) {
+                                val primaryGenre = obj.optString("primaryGenreName", "").trim()
+                                val desc = obj.optString("longDescription", obj.optString("shortDescription", "")).trim()
+                                if (primaryGenre.isNotBlank()) {
+                                    val resolved = phase6Engine.resolveCanonicalGenres(
+                                        title = cleanTitle,
+                                        existingGenres = listOf(primaryGenre),
+                                        synopsis = desc,
+                                        contentType = contentType
+                                    )
+                                    if (resolved.isNotEmpty()) {
+                                        return resolved to desc
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+
+        // 2. Wikipedia REST summary description + extract lookup
+        try {
+            val searchUrl = "https://en.wikipedia.org/w/rest.php/v1/search/page?q=${URLEncoder.encode("$cleanTitle $releaseYear film", "UTF-8")}&limit=2"
+            val req = Request.Builder()
+                .url(searchUrl)
+                .header("User-Agent", "Cineverse/2.0 (https://cineverse.app; contact@cineverse.app) Android")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val pages = JSONObject(resp.body?.string().orEmpty()).optJSONArray("pages")
+                    if (pages != null && pages.length() > 0) {
+                        val page = pages.getJSONObject(0)
+                        val desc = page.optString("description", "")
+                        val excerpt = page.optString("excerpt", "").replace(Regex("<[^>]*>"), "")
+                        val combined = "$desc. $excerpt"
+                        val resolved = phase6Engine.resolveCanonicalGenres(
+                            title = cleanTitle,
+                            existingGenres = emptyList(),
+                            synopsis = combined,
+                            contentType = contentType
+                        )
+                        if (resolved.isNotEmpty()) {
+                            return resolved to excerpt
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+
+        return emptyList<String>() to ""
+    }
+
+    /**
+     * Fetches fresh, verified movie metadata (director, cast, synopsis, genres, runtime, releaseYear,
+     * publicRating, trailerUrl) from Landmark/Catalog, IMDb, Apple iTunes, and Wikipedia REST APIs
+     * during an explicit Backend Reload.
+     */
+    private fun fetchFreshMovieInfo(item: MovieItem): MovieItem {
+        var enriched = item
+        val cleanTitle = item.title.trim()
+        if (cleanTitle.isBlank()) return item
+
+        // 1. Landmark / Verified Catalog authoritative metadata
+        val catalogItem = findLandmarkMatch(cleanTitle.lowercase(Locale.US))
+            ?: phase5Engine.verifiedCatalog.find { it.title.equals(cleanTitle, ignoreCase = true) }
+        if (catalogItem != null) {
+            enriched = enriched.copy(
+                director = catalogItem.director.ifBlank { enriched.director },
+                mainCast = catalogItem.mainCast.ifEmpty { enriched.mainCast },
+                synopsis = catalogItem.synopsis.ifBlank { enriched.synopsis },
+                runtime = catalogItem.runtime.ifBlank { enriched.runtime },
+                releaseYear = if (catalogItem.releaseYear in 1900..2030) catalogItem.releaseYear else enriched.releaseYear,
+                genres = catalogItem.genres.ifEmpty { enriched.genres },
+                publicRating = if (catalogItem.publicRating > 0.0) catalogItem.publicRating else enriched.publicRating,
+                publicRatingSource = catalogItem.publicRatingSource.ifBlank { enriched.publicRatingSource },
+                trailerUrl = catalogItem.trailerUrl.ifBlank { enriched.trailerUrl },
+                composer = catalogItem.composer.ifBlank { enriched.composer }
+            )
+            return enriched
+        }
+
+        // 2. Apple iTunes official studio metadata (director, releaseYear, runtime, primaryGenreName, longDescription)
+        val encoded = try { URLEncoder.encode(cleanTitle, "UTF-8") } catch (_: Exception) { cleanTitle }
+        val mediaType = if (enriched.contentType.contains("Series", true) || enriched.contentType.contains("TV", true)) "tvShow" else "movie"
+        try {
+            val req = Request.Builder()
+                .url("https://itunes.apple.com/search?term=$encoded&media=$mediaType&limit=6")
+                .header("User-Agent", "Cineverse/2.0 (Android)")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val results = JSONObject(resp.body?.string().orEmpty()).optJSONArray("results")
+                    if (results != null) {
+                        for (i in 0 until results.length()) {
+                            val obj = results.getJSONObject(i)
+                            val candName = obj.optString("trackName", obj.optString("collectionName", "")).trim()
+                            if (!isTitleRelevantMatch(cleanTitle, candName)) continue
+
+                            val relDate = obj.optString("releaseDate", "")
+                            val candYear = if (relDate.length >= 4) relDate.substring(0, 4).toIntOrNull() ?: 0 else 0
+                            if (enriched.releaseYear in 1900..2030 && candYear > 0 && kotlin.math.abs(candYear - enriched.releaseYear) > 3) {
+                                continue
+                            }
+
+                            val artistName = obj.optString("artistName", "").trim()
+                            val longDesc = obj.optString("longDescription", obj.optString("shortDescription", "")).trim()
+                            val primaryGenre = obj.optString("primaryGenreName", "").trim()
+                            val trackTimeMs = obj.optLong("trackTimeMillis", 0L)
+                            val runtimeStr = if (trackTimeMs > 60_000L) {
+                                val mins = (trackTimeMs / 60_000L).toInt()
+                                val h = mins / 60
+                                val m = mins % 60
+                                if (h > 0) "${h}h ${m}m" else "${m}m"
+                            } else ""
+
+                            val resolvedGenres = if (primaryGenre.isNotBlank()) {
+                                phase6Engine.resolveCanonicalGenres(
+                                    title = cleanTitle,
+                                    existingGenres = listOf(primaryGenre) + enriched.genres,
+                                    synopsis = longDesc.ifBlank { enriched.synopsis },
+                                    director = artistName.ifBlank { enriched.director },
+                                    mainCast = enriched.mainCast,
+                                    contentType = enriched.contentType
+                                )
+                            } else enriched.genres
+
+                            enriched = enriched.copy(
+                                director = if (artistName.isNotBlank() && (enriched.director.isBlank() || enriched.director == "Filmmaker" || enriched.director == "Series Creator")) artistName else enriched.director,
+                                synopsis = if (longDesc.length > 40) longDesc else enriched.synopsis,
+                                runtime = if (runtimeStr.isNotBlank()) runtimeStr else enriched.runtime,
+                                releaseYear = if (candYear in 1900..2030) candYear else enriched.releaseYear,
+                                genres = resolvedGenres.ifEmpty { enriched.genres }
+                            )
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+
+        // 3. Wikipedia REST summary enrichment for director / cast / plot when still incomplete
+        val needsMoreInfo = enriched.director.isBlank() ||
+            enriched.director == "Filmmaker" ||
+            enriched.director == "Series Creator" ||
+            enriched.synopsis.length < 40 ||
+            enriched.synopsis.contains(" — Movie") ||
+            enriched.mainCast.isEmpty()
+        if (needsMoreInfo) {
+            try {
+                val underscored = cleanTitle.replace(" ", "_")
+                val slugs = buildList {
+                    if (enriched.releaseYear in 1900..2030) add("${underscored}_(${enriched.releaseYear}_film)")
+                    add("${underscored}_(film)")
+                    if (mediaType == "tvShow") add("${underscored}_(TV_series)")
+                }
+                for (slug in slugs) {
+                    val encSlug = URLEncoder.encode(slug, "UTF-8").replace("+", "%20")
+                    val sumReq = Request.Builder()
+                        .url("https://en.wikipedia.org/api/rest_v1/page/summary/$encSlug")
+                        .header("User-Agent", "Cineverse/2.0 (https://cineverse.app; contact@cineverse.app) Android")
+                        .build()
+                    httpClient.newCall(sumReq).execute().use { sumResp ->
+                        if (sumResp.isSuccessful) {
+                            val sumJson = JSONObject(sumResp.body?.string().orEmpty())
+                            val pageTitle = sumJson.optString("title", "")
+                            val extract = sumJson.optString("extract", "").trim()
+                            val summaryDesc = sumJson.optString("description", "").trim()
+                            val low = "$summaryDesc $extract".lowercase(Locale.US)
+                            if (isTitleRelevantMatch(cleanTitle, pageTitle) &&
+                                (low.contains("film") || low.contains("movie") || low.contains("television series") || low.contains("directed by"))
+                            ) {
+                                var dir = enriched.director
+                                val dirMatch = Regex("""(?:directed|created)\s+by\s+([A-Z][a-zA-Z\.\s\-&']+?)(?: and|,|\.|\n| from| with| for)""").find("$extract $summaryDesc")
+                                if (dirMatch != null) {
+                                    dir = dirMatch.groupValues[1].trim()
+                                }
+                                val parsedCast = mutableListOf<String>()
+                                val starMatch = Regex("""(?:stars|starring|featuring)\s+([^\.]+)\.""").find(extract)
+                                if (starMatch != null) {
+                                    starMatch.groupValues[1].replace(" and ", ",").split(",").forEach { token ->
+                                        val cleaned = token.trim().replace(Regex("""^(as|with|Alongside)\s+""", RegexOption.IGNORE_CASE), "")
+                                        if (cleaned.length in 4..32 && cleaned[0].isUpperCase()) parsedCast.add(cleaned)
+                                    }
+                                }
+                                val wikiGenres = phase6Engine.resolveCanonicalGenres(
+                                    title = cleanTitle,
+                                    existingGenres = enriched.genres,
+                                    synopsis = "$summaryDesc. $extract",
+                                    director = dir,
+                                    mainCast = parsedCast.ifEmpty { enriched.mainCast },
+                                    contentType = enriched.contentType
+                                )
+                                enriched = enriched.copy(
+                                    director = if (dir.isNotBlank() && dir != "Filmmaker" && dir != "Series Creator") dir else enriched.director,
+                                    mainCast = if (enriched.mainCast.isEmpty() && parsedCast.isNotEmpty()) parsedCast.take(6) else enriched.mainCast,
+                                    synopsis = if (extract.length > 40 && (enriched.synopsis.length < 40 || enriched.synopsis.contains(" — Movie"))) extract else enriched.synopsis,
+                                    genres = wikiGenres.ifEmpty { enriched.genres }
+                                )
+                                return enriched
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+
+        return enriched
+    }
+
+    suspend fun backfillMissingPosters(forceReverifyPosters: Boolean = false): Int = withContext(Dispatchers.IO) {
         var anyChanged = false
+        var restoredPostersCount = 0
 
         val updatedLibrary = _userLibrary.value.map { item ->
-            val sanitized = sanitizePosterUrl(item.posterUrl)
-            val needsHeal = sanitized.isBlank() || sanitized in failedPosterUrls || !verifyPosterReachable(sanitized)
+            var currentItem = item
+
+            // 1. Canonical genre normalization & fresh info enrichment on explicit reload or placeholder items
+            if (forceReverifyPosters) {
+                val refreshedInfo = fetchFreshMovieInfo(currentItem)
+                if (refreshedInfo != currentItem) {
+                    anyChanged = true
+                    currentItem = refreshedInfo
+                }
+            }
+
+            val canonicalGenres = phase6Engine.resolveCanonicalGenres(
+                title = currentItem.title,
+                existingGenres = currentItem.genres,
+                synopsis = currentItem.synopsis,
+                director = currentItem.director,
+                mainCast = currentItem.mainCast,
+                contentType = currentItem.contentType
+            )
+            if (canonicalGenres != currentItem.genres && canonicalGenres.isNotEmpty()) {
+                anyChanged = true
+                currentItem = currentItem.copy(genres = canonicalGenres)
+            }
+
+            val hasLegacyTemplateSynopsis = currentItem.synopsis.contains(" — Movie") ||
+                currentItem.synopsis.contains(" — Web Series") ||
+                currentItem.synopsis.isBlank()
+            val onlyDefaultDrama = currentItem.genres == listOf("Drama") && hasLegacyTemplateSynopsis
+            if (onlyDefaultDrama && !forceReverifyPosters) {
+                val (liveGenres, liveSynopsis) = fetchLiveGenresAndSynopsis(
+                    title = currentItem.title,
+                    releaseYear = currentItem.releaseYear,
+                    contentType = currentItem.contentType
+                )
+                if (liveGenres.isNotEmpty() && liveGenres != currentItem.genres) {
+                    anyChanged = true
+                    currentItem = currentItem.copy(
+                        genres = liveGenres,
+                        synopsis = if (liveSynopsis.isNotBlank() && hasLegacyTemplateSynopsis) liveSynopsis else currentItem.synopsis
+                    )
+                }
+            }
+
+            // 2. Poster Verification & Healing:
+            // - On normal startup, NEVER overwrite a valid trusted poster due to transient network errors.
+            // - On explicit Reload Backend (forceReverifyPosters = true), actively re-fetch true verified studio posters!
+            val sanitized = sanitizePosterUrl(currentItem.posterUrl)
+            val catalogMatchUrl = (findLandmarkMatch(currentItem.title.lowercase(Locale.US))?.posterUrl
+                ?: phase5Engine.verifiedCatalog.find { it.title.equals(currentItem.title, ignoreCase = true) }?.posterUrl)
+                ?.let { sanitizePosterUrl(it) }
+                .orEmpty()
+
+            val isBadOrMissing = sanitized.isBlank() ||
+                sanitized in failedPosterUrls ||
+                isLikelyBadPosterUrl(sanitized)
+
+            val needsHeal = isBadOrMissing || forceReverifyPosters
+
             if (needsHeal) {
-                val resolved = resolveBestPoster(item.title, item.releaseYear, "", failedUrl = sanitized)
-                if (resolved.isNotBlank() && resolved != item.posterUrl) {
+                val resolved = if (catalogMatchUrl.isNotBlank() &&
+                    catalogMatchUrl !in failedPosterUrls &&
+                    !isLikelyBadPosterUrl(catalogMatchUrl) &&
+                    !isPosterDefinitivelyBroken(catalogMatchUrl)
+                ) {
+                    catalogMatchUrl
+                } else {
+                    resolveBestPoster(
+                        title = currentItem.title,
+                        releaseYear = currentItem.releaseYear,
+                        currentUrl = "",
+                        failedUrl = if (isBadOrMissing) sanitized else "",
+                        contentType = currentItem.contentType
+                    )
+                }
+                if (resolved.isNotBlank() && !isLikelyBadPosterUrl(resolved) && resolved != currentItem.posterUrl) {
                     anyChanged = true
-                    item.copy(posterUrl = resolved, bannerUrl = resolved)
-                } else if (item.posterUrl != sanitized) {
+                    restoredPostersCount++
+                    currentItem.copy(posterUrl = resolved, bannerUrl = resolved)
+                } else if (isBadOrMissing && currentItem.posterUrl.isNotBlank() && isLikelyBadPosterUrl(currentItem.posterUrl)) {
                     anyChanged = true
-                    item.copy(posterUrl = "", bannerUrl = "")
-                } else item
-            } else item
+                    currentItem.copy(posterUrl = "", bannerUrl = "")
+                } else currentItem
+            } else currentItem
         }
         if (anyChanged) _userLibrary.value = updatedLibrary
+
+        val libraryPosterMap = _userLibrary.value
+            .filter { it.posterUrl.isNotBlank() && !isLikelyBadPosterUrl(it.posterUrl) }
+            .associateBy({ it.title.lowercase(Locale.US) }, { it.posterUrl })
 
         var diaryChanged = false
         val updatedDiary = _diaryEntries.value.map { entry ->
             val sanitized = sanitizePosterUrl(entry.posterUrl)
-            val libYear = _userLibrary.value.find { it.title.equals(entry.movieTitle, ignoreCase = true) }?.releaseYear ?: 2024
-            val needsHeal = sanitized.isBlank() || sanitized in failedPosterUrls || !verifyPosterReachable(sanitized)
-            if (needsHeal && entry.movieTitle.isNotBlank()) {
-                val resolved = resolveBestPoster(entry.movieTitle, libYear, "", failedUrl = sanitized)
-                if (resolved.isNotBlank() && resolved != entry.posterUrl) {
+            val matchedLibPoster = libraryPosterMap[entry.movieTitle.lowercase(Locale.US)]
+            val isBadOrMissing = sanitized.isBlank() || sanitized in failedPosterUrls || isLikelyBadPosterUrl(sanitized)
+            if (matchedLibPoster != null && (isBadOrMissing || (forceReverifyPosters && sanitized != matchedLibPoster))) {
+                diaryChanged = true
+                restoredPostersCount++
+                entry.copy(posterUrl = matchedLibPoster)
+            } else if ((isBadOrMissing || forceReverifyPosters) && entry.movieTitle.isNotBlank()) {
+                val libMatch = _userLibrary.value.find { it.title.equals(entry.movieTitle, ignoreCase = true) }
+                val libYear = libMatch?.releaseYear ?: 2024
+                val resolved = resolveBestPoster(
+                    title = entry.movieTitle,
+                    releaseYear = libYear,
+                    currentUrl = "",
+                    failedUrl = if (isBadOrMissing) sanitized else "",
+                    contentType = libMatch?.contentType ?: "Movie"
+                )
+                if (resolved.isNotBlank() && !isLikelyBadPosterUrl(resolved) && resolved != entry.posterUrl) {
                     diaryChanged = true
+                    restoredPostersCount++
                     entry.copy(posterUrl = resolved)
                 } else entry
             } else entry
         }
         if (diaryChanged) _diaryEntries.value = updatedDiary
 
-        if (anyChanged || diaryChanged) {
-            persistLocalVault()
+        var histChanged = false
+        val updatedHist = _viewingHistory.value.map { hist ->
+            val sanitized = sanitizePosterUrl(hist.posterUrl)
+            val matchedLibPoster = libraryPosterMap[hist.movieTitle.lowercase(Locale.US)]
+            val isBadOrMissing = sanitized.isBlank() || sanitized in failedPosterUrls || isLikelyBadPosterUrl(sanitized)
+            if (matchedLibPoster != null && (isBadOrMissing || (forceReverifyPosters && sanitized != matchedLibPoster))) {
+                histChanged = true
+                hist.copy(posterUrl = matchedLibPoster)
+            } else hist
         }
+        if (histChanged) _viewingHistory.value = updatedHist
+
+        if (anyChanged || diaryChanged || histChanged) {
+            persistLocalVault()
+            if (forceReverifyPosters && auth?.currentUser != null) {
+                _userLibrary.value.forEach { syncItemToFirestore(it) }
+            }
+        }
+        restoredPostersCount
     }
 
     suspend fun refreshFromBackend() = withContext(Dispatchers.IO) {
+        clearImageCache(appContext)
         searchCache.clear()
         posterCache.clear()
         failedPosterUrls.clear()
@@ -2541,8 +3599,41 @@ class CineverseRepository(context: Context) {
         if (auth?.currentUser != null) {
             syncAllWithFirestore()
         }
-        backfillMissingPosters()
+        backfillMissingPosters(forceReverifyPosters = true)
         _refreshVersion.value = _refreshVersion.value + 1
+    }
+
+    /**
+     * Explicit one-tap backend reload triggered from Settings:
+     * Clears both Coil memory+disk caches on sharedImageLoader, clears stale poster/search caches,
+     * re-syncs cloud state if signed in, actively re-fetches true verified movie posters & fresh info
+     * across library/diary/history, and bumps UI refresh version.
+     */
+    suspend fun reloadBackend(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        try {
+            clearImageCache(appContext)
+            searchCache.clear()
+            posterCache.clear()
+            failedPosterUrls.clear()
+            phase5Engine.clearCaches()
+            if (auth?.currentUser != null) {
+                syncAllWithFirestore()
+            }
+            val restored = backfillMissingPosters(forceReverifyPosters = true)
+            persistLocalVault()
+            _refreshVersion.value = _refreshVersion.value + 1
+            val msg = if (restored > 0) {
+                "Backend reloaded • Restored $restored verified poster${if (restored == 1) "" else "s"} & refreshed movie info."
+            } else {
+                "Backend reloaded • All posters & movie info verified."
+            }
+            true to msg
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("CineverseRepo", "reloadBackend error: ${e.message}")
+            false to "Backend reload failed: ${e.localizedMessage ?: "Network error"}"
+        }
     }
 
     fun filterAndSortMovies(
@@ -2579,7 +3670,8 @@ class CineverseRepository(context: Context) {
 
         findLandmarkMatch(normalized)?.let { candidates.add(it) }
 
-        val combinedPool = (_userLibrary.value + phase5Engine.verifiedCatalog).distinctBy { it.title.lowercase() }
+        val visibleUserLib = if (_isLockedFolderUnlocked.value) _userLibrary.value else _userLibrary.value.filterNot { it.isLocked }
+        val combinedPool = (visibleUserLib + phase5Engine.verifiedCatalog).distinctBy { it.title.lowercase() }
         for (item in combinedPool) {
             if (candidates.any { it.title.equals(item.title, ignoreCase = true) }) continue
             val tLower = item.title.lowercase()
@@ -2603,7 +3695,7 @@ class CineverseRepository(context: Context) {
         return candidates
             .filter { item ->
                 val typeOk = contentType == "All" || item.contentType.equals(contentType, ignoreCase = true)
-                val genreOk = genre == "All" || item.genres.any { it.equals(genre, ignoreCase = true) }
+                val genreOk = genre == "All" || phase6Engine.matchesGenre(item, genre)
                 typeOk && genreOk
             }
             .sortedWith(
@@ -2680,6 +3772,8 @@ class CineverseRepository(context: Context) {
                         if (arr != null) {
                             for (i in 0 until minOf(arr.length(), 8)) {
                                 val itemObj = arr.optJSONObject(i) ?: continue
+                                val imdbId = itemObj.optString("id", "")
+                                if (!imdbId.startsWith("tt", ignoreCase = true)) continue
                                 val title = itemObj.optString("l", "").trim()
                                 val qType = itemObj.optString("q", "").lowercase()
                                 val year = itemObj.optInt("y", 0)
@@ -2689,16 +3783,28 @@ class CineverseRepository(context: Context) {
                                 if (!isMediaTitle || title.isBlank()) continue
                                 if (liveResults.any { it.title.equals(title, ignoreCase = true) }) continue
 
-                                val rawImg = itemObj.optJSONObject("i")?.optString("imageUrl", "").orEmpty()
-                                val poster = sanitizePosterUrl(
+                                val imgObj = itemObj.optJSONObject("i")
+                                val imgW = imgObj?.optInt("width", 0) ?: 0
+                                val imgH = imgObj?.optInt("height", 0) ?: 0
+                                val rawImg = if (imgW > 0 && imgH > 0 && imgW > imgH * 1.15f) "" else imgObj?.optString("imageUrl", "").orEmpty()
+                                val candidatePoster = sanitizePosterUrl(
                                     if (rawImg.contains("._V1_")) {
                                         rawImg.replace(Regex("""\._V1_.*?\.(jpg|png)""", RegexOption.IGNORE_CASE), "._V1_QL80_UX600_.jpg")
                                     } else rawImg
                                 )
+                                val poster = if (isLikelyBadPosterUrl(candidatePoster)) "" else candidatePoster
                                 val resolvedYear = year.takeIf { it in 1920..2030 } ?: 2023
                                 val cType = if (qType.contains("tv") || qType.contains("series") || qType.contains("mini-series")) "Web Series" else "Movie"
                                 val stars = itemObj.optString("s", "").split(",").map { it.trim() }.filter { it.isNotBlank() }
                                 val quotes = lookupQuotes(title)
+                                val imdbSynopsis = "$title ($resolvedYear) — ${cType}${if (stars.isNotEmpty()) " featuring ${stars.joinToString(", ")}" else ""}."
+                                val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                                    title = title,
+                                    existingGenres = emptyList(),
+                                    synopsis = imdbSynopsis,
+                                    mainCast = stars,
+                                    contentType = cType
+                                )
 
                                 liveResults.add(
                                     MovieItem(
@@ -2710,9 +3816,9 @@ class CineverseRepository(context: Context) {
                                         contentType = cType,
                                         posterUrl = poster,
                                         bannerUrl = poster,
-                                        synopsis = "$title ($resolvedYear) — ${cType}${if (stars.isNotEmpty()) " featuring ${stars.joinToString(", ")}" else ""}.",
+                                        synopsis = imdbSynopsis,
                                         runtime = if (cType == "Movie") "2h 05m" else "Series",
-                                        genres = if (cType == "Web Series") listOf("Drama", "Thriller", "Series") else listOf("Cinema", "Drama"),
+                                        genres = resolvedGenres,
                                         language = "Multi-Audio",
                                         country = "Global",
                                         mainCast = stars,
@@ -2722,7 +3828,7 @@ class CineverseRepository(context: Context) {
                                         quotesList = quotes,
                                         publicRating = 8.4,
                                         publicRatingSource = "IMDb 8.4 / 10",
-                                        signatureColorHex = determineSignatureColor(title, cType),
+                                        signatureColorHex = determineSignatureColor(title, resolvedGenres.firstOrNull() ?: cType),
                                         streamingProviders = listOf(
                                             StreamingProvider("Prime Video", "Subscription", "https://primevideo.com", "com.amazon.avod.thirdpartyclient", "Verified Today"),
                                             StreamingProvider("Netflix", "Subscription", "https://netflix.com", "com.netflix.mediaclient", "Verified Today"),
@@ -2765,15 +3871,20 @@ class CineverseRepository(context: Context) {
                                     desc.contains("series") || desc.contains("television") ||
                                     desc.contains("show") || desc.contains("miniseries") ||
                                     desc.contains("thriller") || desc.contains("drama") ||
+                                    desc.contains("comedy") || desc.contains("action") ||
                                     rawTitle.contains("(film)", true) || rawTitle.contains("series)", true)
 
                                 if (key.isNotBlank() && isRelevantWikiPage) {
                                     val cleanTitle = rawTitle.replace(
-                                        Regex("""\s*\((Indian\s+TV\s+series|TV\s+series|miniseries|web\s+series|\d{4}\s+film|film)\)""", RegexOption.IGNORE_CASE),
+                                        Regex("""\s*\((Indian\s+TV\s+series|TV\s+series|miniseries|web\s+series|\d{4}\s+[a-zA-Z\s\-]*film|[a-zA-Z\s\-]*film)\)""", RegexOption.IGNORE_CASE),
                                         ""
                                     ).trim()
 
-                                    if (liveResults.none { it.title.equals(cleanTitle, ignoreCase = true) }) {
+                                    val existingIdx = liveResults.indexOfFirst { it.title.equals(cleanTitle, ignoreCase = true) }
+                                    val existingItem = if (existingIdx >= 0) liveResults[existingIdx] else null
+                                    val needsWikiEnrichment = existingItem == null || existingItem.id.startsWith("imdb_")
+
+                                    if (needsWikiEnrichment) {
                                         val summaryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/$key"
                                         val sumReq = Request.Builder()
                                             .url(summaryUrl)
@@ -2791,14 +3902,16 @@ class CineverseRepository(context: Context) {
                                                     val summaryDesc = sumJson.optString("description", "")
 
                                                     val yearMatch = Regex("""\b(19\d\d|20\d\d)\b""").find(summaryDesc + " " + extract)
-                                                    val year = yearMatch?.value?.toIntOrNull() ?: 2023
+                                                    val year = yearMatch?.value?.toIntOrNull() ?: existingItem?.releaseYear ?: 2023
 
-                                                    var posterUrl = thumbSource.ifBlank { originalImg }.replace("http://", "https://")
+                                                    val rawWikiPoster = sanitizePosterUrl(thumbSource.ifBlank { originalImg })
+                                                    var posterUrl = if (isLikelyBadPosterUrl(rawWikiPoster)) "" else rawWikiPoster
                                                     if (posterUrl.isBlank()) {
-                                                        posterUrl = fetchImdbSuggestionPoster(cleanTitle, year)
+                                                        posterUrl = existingItem?.posterUrl?.takeIf { !isLikelyBadPosterUrl(it) }?.ifBlank { fetchImdbSuggestionPoster(cleanTitle, year) }
+                                                            ?: fetchImdbSuggestionPoster(cleanTitle, year)
                                                     }
 
-                                                    var director = "Filmmaker"
+                                                    var director = existingItem?.director?.takeIf { it != "Filmmaker" && it != "Series Creator" } ?: "Filmmaker"
                                                     val dirMatch = Regex("""(?:directed|created)\s+by\s+([A-Z][a-zA-Z\.\s\-&']+?)(?: and|,|\.|\n| from| with| for)""").find(extract + " " + summaryDesc)
                                                     if (dirMatch != null) {
                                                         director = dirMatch.groupValues[1].trim()
@@ -2825,42 +3938,65 @@ class CineverseRepository(context: Context) {
                                                         extract.contains("television series", true) ||
                                                         extract.contains("streaming television", true) ||
                                                         rawTitle.contains("series", true)
+                                                    val cType = if (isSeries) "Web Series" else "Movie"
                                                     val isHindi = extract.contains("Hindi", true) || summaryDesc.contains("Hindi", true) || summaryDesc.contains("Indian", true)
                                                     val quotes = lookupQuotes(cleanTitle)
-                                                    val sigColor = determineSignatureColor(cleanTitle, summaryDesc)
+                                                    val wikiGenres = phase6Engine.resolveCanonicalGenres(
+                                                        title = cleanTitle,
+                                                        existingGenres = existingItem?.genres ?: emptyList(),
+                                                        synopsis = "$summaryDesc. $extract",
+                                                        director = director,
+                                                        mainCast = if (parsedCast.isNotEmpty()) parsedCast else (existingItem?.mainCast ?: emptyList()),
+                                                        contentType = cType
+                                                    )
+                                                    val sigColor = determineSignatureColor(cleanTitle, wikiGenres.firstOrNull() ?: summaryDesc)
                                                     val ytFull = lookupYoutubeFullMovieUrl(cleanTitle, year)
 
-                                                    liveResults.add(
-                                                        MovieItem(
-                                                            id = "wiki_${key.hashCode()}",
-                                                            title = cleanTitle,
-                                                            originalTitle = cleanTitle,
-                                                            releaseYear = year,
-                                                            releaseDate = "$year",
-                                                            contentType = if (isSeries) "Web Series" else "Movie",
-                                                            posterUrl = posterUrl,
-                                                            bannerUrl = originalImg.ifBlank { posterUrl },
-                                                            synopsis = extract.ifBlank { "Critically recognized cinematic release." },
-                                                            runtime = if (isSeries) "Series" else "1h 55m",
-                                                            genres = listOf(if (isSeries) "Drama" else "Cinema", if (isSeries) "Series" else "Movie"),
+                                                    if (existingItem != null && existingIdx >= 0) {
+                                                        liveResults[existingIdx] = existingItem.copy(
+                                                            synopsis = extract.ifBlank { existingItem.synopsis },
+                                                            genres = wikiGenres,
+                                                            director = if (director != "Filmmaker") director else existingItem.director,
+                                                            mainCast = if (existingItem.mainCast.isNotEmpty()) existingItem.mainCast else parsedCast.take(6),
+                                                            posterUrl = existingItem.posterUrl.ifBlank { posterUrl },
+                                                            bannerUrl = existingItem.bannerUrl.ifBlank { originalImg.ifBlank { posterUrl } },
                                                             language = if (isHindi) "Hindi" else "English",
                                                             country = if (isHindi) "India" else "Global",
-                                                            publicRating = 8.6,
-                                                            publicRatingSource = "Public Rating 8.6 / 10",
-                                                            director = director,
-                                                            mainCast = parsedCast.take(6),
-                                                            youtubeFullMovieUrl = ytFull,
-                                                            inlineQuote = quotes.firstOrNull() ?: Quote("", ""),
-                                                            quotesList = quotes,
-                                                            signatureColorHex = sigColor,
-                                                            streamingProviders = listOf(
-                                                                StreamingProvider("Prime Video", "Subscription", "https://primevideo.com", "com.amazon.avod.thirdpartyclient", "Verified Today"),
-                                                                StreamingProvider("Disney+ Hotstar", "Subscription", "https://hotstar.com", "in.startv.hotstar", "Verified Today"),
-                                                                StreamingProvider("Netflix", "Subscription", "https://netflix.com", "com.netflix.mediaclient", "Verified Today")
-                                                            ),
-                                                            isVerified = true
+                                                            signatureColorHex = sigColor
                                                         )
-                                                    )
+                                                    } else {
+                                                        liveResults.add(
+                                                            MovieItem(
+                                                                id = "wiki_${key.hashCode()}",
+                                                                title = cleanTitle,
+                                                                originalTitle = cleanTitle,
+                                                                releaseYear = year,
+                                                                releaseDate = "$year",
+                                                                contentType = cType,
+                                                                posterUrl = posterUrl,
+                                                                bannerUrl = originalImg.ifBlank { posterUrl },
+                                                                synopsis = extract.ifBlank { "Critically recognized cinematic release." },
+                                                                runtime = if (isSeries) "Series" else "1h 55m",
+                                                                genres = wikiGenres,
+                                                                language = if (isHindi) "Hindi" else "English",
+                                                                country = if (isHindi) "India" else "Global",
+                                                                publicRating = 8.6,
+                                                                publicRatingSource = "Public Rating 8.6 / 10",
+                                                                director = director,
+                                                                mainCast = parsedCast.take(6),
+                                                                youtubeFullMovieUrl = ytFull,
+                                                                inlineQuote = quotes.firstOrNull() ?: Quote("", ""),
+                                                                quotesList = quotes,
+                                                                signatureColorHex = sigColor,
+                                                                streamingProviders = listOf(
+                                                                    StreamingProvider("Prime Video", "Subscription", "https://primevideo.com", "com.amazon.avod.thirdpartyclient", "Verified Today"),
+                                                                    StreamingProvider("Disney+ Hotstar", "Subscription", "https://hotstar.com", "in.startv.hotstar", "Verified Today"),
+                                                                    StreamingProvider("Netflix", "Subscription", "https://netflix.com", "com.netflix.mediaclient", "Verified Today")
+                                                                ),
+                                                                isVerified = true
+                                                            )
+                                                        )
+                                                    }
                                                 }
                                             }
                                         } catch (e: Exception) {
@@ -2898,8 +4034,8 @@ class CineverseRepository(context: Context) {
                                 val wrapperType = item.optString("wrapperType", "")
 
                                 if (kind == "feature-movie" || wrapperType == "track") {
-                                    val trackName = item.optString("trackName", item.optString("collectionName", ""))
-                                    if (trackName.isNotBlank() && liveResults.none { it.title.equals(trackName, ignoreCase = true) }) {
+                                    val trackName = item.optString("trackName", item.optString("collectionName", "")).trim()
+                                    if (trackName.isNotBlank()) {
                                         val rawArtwork = item.optString("artworkUrl100", "").replace("http://", "https://")
                                         val fastPoster = rawArtwork.replace("100x100bb", "600x600bb")
                                         val releaseDate = item.optString("releaseDate", "")
@@ -2912,41 +4048,67 @@ class CineverseRepository(context: Context) {
                                         val ratingStr = item.optString("contentAdvisoryRating", "UA")
                                         val director = item.optString("artistName", "Filmmaker")
                                         val quotes = lookupQuotes(trackName)
-                                        val sigColor = determineSignatureColor(trackName, itemGenre)
+                                        val existingIdx = liveResults.indexOfFirst { it.title.equals(trackName, ignoreCase = true) }
+                                        val existingItem = if (existingIdx >= 0) liveResults[existingIdx] else null
+                                        val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                                            title = trackName,
+                                            existingGenres = listOf(itemGenre) + (existingItem?.genres ?: emptyList()),
+                                            synopsis = synopsis,
+                                            director = director,
+                                            mainCast = existingItem?.mainCast ?: emptyList(),
+                                            contentType = "Movie"
+                                        )
+                                        val sigColor = determineSignatureColor(trackName, resolvedGenres.firstOrNull() ?: itemGenre)
                                         val ytFull = lookupYoutubeFullMovieUrl(trackName, year)
 
-                                        liveResults.add(
-                                            MovieItem(
-                                                id = "itunes_${item.optLong("trackId", i.toLong())}",
-                                                title = trackName,
-                                                originalTitle = trackName,
-                                                releaseYear = year,
-                                                releaseDate = releaseDate,
-                                                contentType = "Movie",
-                                                posterUrl = fastPoster,
-                                                bannerUrl = fastPoster,
-                                                synopsis = synopsis,
-                                                runtime = runtimeMinutes,
-                                                genres = listOf(itemGenre, "Movie"),
-                                                language = "English",
-                                                country = "Global",
-                                                ageRating = ratingStr,
-                                                publicRating = 8.8,
-                                                publicRatingSource = "Public Rating 8.8 / 10",
-                                                director = director,
-                                                trailerUrl = previewUrl,
-                                                youtubeFullMovieUrl = ytFull,
-                                                inlineQuote = quotes.firstOrNull() ?: Quote("", ""),
-                                                quotesList = quotes,
-                                                signatureColorHex = sigColor,
-                                                streamingProviders = listOf(
-                                                    StreamingProvider("Prime Video", "Rent/Buy", "https://primevideo.com", "com.amazon.avod.thirdpartyclient", "Verified Today"),
-                                                    StreamingProvider("Apple TV", "Subscription", "https://tv.apple.com", "com.apple.atve.androidtv.appletv", "Verified Today"),
-                                                    StreamingProvider("Netflix", "Subscription", "https://netflix.com", "com.netflix.mediaclient", "Verified Today")
-                                                ),
-                                                isVerified = true
+                                        if (existingItem != null && existingIdx >= 0) {
+                                            if (existingItem.id.startsWith("imdb_") || existingItem.id.startsWith("wiki_")) {
+                                                liveResults[existingIdx] = existingItem.copy(
+                                                    genres = resolvedGenres,
+                                                    synopsis = if (existingItem.synopsis.contains(" — Movie") && synopsis.isNotBlank()) synopsis else existingItem.synopsis,
+                                                    director = if (existingItem.director == "Filmmaker" && director.isNotBlank()) director else existingItem.director,
+                                                    runtime = if (trackTime > 0) runtimeMinutes else existingItem.runtime,
+                                                    trailerUrl = existingItem.trailerUrl.ifBlank { previewUrl },
+                                                    posterUrl = existingItem.posterUrl.ifBlank { fastPoster },
+                                                    bannerUrl = existingItem.bannerUrl.ifBlank { fastPoster },
+                                                    language = if (existingItem.language == "Multi-Audio") "English" else existingItem.language,
+                                                    signatureColorHex = sigColor
+                                                )
+                                            }
+                                        } else {
+                                            liveResults.add(
+                                                MovieItem(
+                                                    id = "itunes_${item.optLong("trackId", i.toLong())}",
+                                                    title = trackName,
+                                                    originalTitle = trackName,
+                                                    releaseYear = year,
+                                                    releaseDate = releaseDate,
+                                                    contentType = "Movie",
+                                                    posterUrl = fastPoster,
+                                                    bannerUrl = fastPoster,
+                                                    synopsis = synopsis,
+                                                    runtime = runtimeMinutes,
+                                                    genres = resolvedGenres,
+                                                    language = "English",
+                                                    country = "Global",
+                                                    ageRating = ratingStr,
+                                                    publicRating = 8.8,
+                                                    publicRatingSource = "Public Rating 8.8 / 10",
+                                                    director = director,
+                                                    trailerUrl = previewUrl,
+                                                    youtubeFullMovieUrl = ytFull,
+                                                    inlineQuote = quotes.firstOrNull() ?: Quote("", ""),
+                                                    quotesList = quotes,
+                                                    signatureColorHex = sigColor,
+                                                    streamingProviders = listOf(
+                                                        StreamingProvider("Prime Video", "Rent/Buy", "https://primevideo.com", "com.amazon.avod.thirdpartyclient", "Verified Today"),
+                                                        StreamingProvider("Apple TV", "Subscription", "https://tv.apple.com", "com.apple.atve.androidtv.appletv", "Verified Today"),
+                                                        StreamingProvider("Netflix", "Subscription", "https://netflix.com", "com.netflix.mediaclient", "Verified Today")
+                                                    ),
+                                                    isVerified = true
+                                                )
                                             )
-                                        )
+                                        }
                                     }
                                 }
                             }
@@ -2985,6 +4147,12 @@ class CineverseRepository(context: Context) {
                                 if (genresArray != null) {
                                     for (g in 0 until genresArray.length()) genresList.add(genresArray.getString(g))
                                 }
+                                val resolvedTvGenres = phase6Engine.resolveCanonicalGenres(
+                                    title = title,
+                                    existingGenres = genresList,
+                                    synopsis = summaryRaw,
+                                    contentType = "Web Series"
+                                )
                                 val language = item.optString("language", "English")
 
                                 liveResults.add(
@@ -2999,7 +4167,7 @@ class CineverseRepository(context: Context) {
                                         bannerUrl = sanitizePosterUrl(posterUrl),
                                         synopsis = summaryRaw.ifBlank { "Live entertainment series on streaming networks." },
                                         runtime = "${item.optInt("averageRuntime", 50)}m per episode",
-                                        genres = if (genresList.isNotEmpty()) genresList else listOf("Drama", "Series"),
+                                        genres = resolvedTvGenres,
                                         language = language,
                                         country = item.optJSONObject("network")?.optJSONObject("country")?.optString("name") ?: "International",
                                         publicRating = if (rating > 0) rating else 8.0,
@@ -3065,8 +4233,8 @@ class CineverseRepository(context: Context) {
                                             genres = listOf("Anime", "Animation", "Action"),
                                             language = "Japanese",
                                             country = "Japan",
-                                            publicRating = String.format("%.1f", score).toDoubleOrNull() ?: 8.4,
-                                            publicRatingSource = "Kitsu ${String.format("%.1f", score)} / 10",
+                                            publicRating = String.format(Locale.US, "%.1f", score).toDoubleOrNull() ?: 8.4,
+                                            publicRatingSource = "Kitsu ${String.format(Locale.US, "%.1f", score)} / 10",
                                             signatureColorHex = "#2A9D8F",
                                             streamingProviders = listOf(
                                                 StreamingProvider("Crunchyroll", "Subscription", "https://crunchyroll.com", "com.crunchyroll.crunchyroid", "Verified Today")
@@ -3116,7 +4284,7 @@ class CineverseRepository(context: Context) {
 
         val filtered = sortedResults.filter { movie ->
             val typeMatch = contentType == "All" || movie.contentType.equals(contentType, ignoreCase = true)
-            val genreMatch = genre == "All" || movie.genres.any { it.equals(genre, ignoreCase = true) }
+            val genreMatch = genre == "All" || phase6Engine.matchesGenre(movie, genre)
             typeMatch && genreMatch
         }
 
@@ -3190,11 +4358,23 @@ class CineverseRepository(context: Context) {
     }
 
     /**
-     * Fetches a movie poster thumbnail from Wikipedia / Wikimedia Commons if primary poster is empty or failed.
+     * Fetches a strictly title-verified movie/series poster thumbnail from Wikipedia
+     * (en.wikipedia fair-use posters only — rejects random actor/location Commons images).
      */
     suspend fun fetchWikipediaMoviePoster(title: String, releaseYear: Int): String = withContext(Dispatchers.IO) {
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return@withContext ""
+
+        fun isFilmOrSeriesSummary(descAndExtract: String): Boolean {
+            val low = descAndExtract.lowercase(Locale.US)
+            return low.contains("film") ||
+                low.contains("movie") ||
+                low.contains("television series") ||
+                low.contains("tv series") ||
+                low.contains("miniseries") ||
+                low.contains("anime") ||
+                low.contains("directed by")
+        }
 
         // 0. Try exact Wikipedia REST page summary slugs first
         val exactSlugs = buildList {
@@ -3215,14 +4395,19 @@ class CineverseRepository(context: Context) {
                 httpClient.newCall(sumReq).execute().use { sumResp ->
                     if (sumResp.isSuccessful) {
                         val sumJson = JSONObject(sumResp.body?.string().orEmpty())
-                        val desc = (sumJson.optString("description", "") + " " + sumJson.optString("extract", "")).lowercase()
-                        if (desc.contains("film") || desc.contains("movie") || desc.contains("series") || desc.contains("directed by")) {
+                        val pageTitle = sumJson.optString("title", "")
+                        val desc = sumJson.optString("description", "") + " " + sumJson.optString("extract", "")
+                        if (isTitleRelevantMatch(cleanTitle, pageTitle) && isFilmOrSeriesSummary(desc)) {
                             val src = sanitizePosterUrl(
                                 sumJson.optJSONObject("thumbnail")?.optString("source", "")
                                     ?: sumJson.optJSONObject("originalimage")?.optString("source", "")
                                     ?: ""
                             )
-                            if (src.isNotBlank() && src !in failedPosterUrls && verifyPosterReachable(src)) {
+                            if (src.isNotBlank() &&
+                                src !in failedPosterUrls &&
+                                !isLikelyBadPosterUrl(src) &&
+                                verifyPosterReachable(src)
+                            ) {
                                 return@withContext src
                             }
                         }
@@ -3235,13 +4420,12 @@ class CineverseRepository(context: Context) {
             if (releaseYear in 1900..2030) add("$cleanTitle $releaseYear film")
             add("$cleanTitle film")
             add("$cleanTitle television series")
-            add(cleanTitle)
         }.distinct()
 
         for (queryStr in queries) {
             try {
                 val q = URLEncoder.encode(queryStr, "UTF-8")
-                val searchUrl = "https://en.wikipedia.org/w/rest.php/v1/search/page?q=$q&limit=3"
+                val searchUrl = "https://en.wikipedia.org/w/rest.php/v1/search/page?q=$q&limit=4"
                 val req = Request.Builder()
                     .url(searchUrl)
                     .header("User-Agent", "Cineverse/2.0 (https://cineverse.app; contact@cineverse.app) Android")
@@ -3252,10 +4436,19 @@ class CineverseRepository(context: Context) {
                         if (pages != null) {
                             for (i in 0 until pages.length()) {
                                 val page = pages.getJSONObject(i)
+                                val pageTitle = page.optString("title", "")
+                                val pageDesc = page.optString("description", "") + " " + page.optString("excerpt", "")
+                                if (!isTitleRelevantMatch(cleanTitle, pageTitle) || !isFilmOrSeriesSummary(pageDesc)) {
+                                    continue
+                                }
                                 val thumb = page.optJSONObject("thumbnail")?.optString("url", "") ?: ""
                                 if (thumb.isNotBlank()) {
                                     val normalized = sanitizePosterUrl(if (thumb.startsWith("//")) "https:$thumb" else thumb)
-                                    if (normalized.isNotBlank() && normalized !in failedPosterUrls && verifyPosterReachable(normalized)) {
+                                    if (normalized.isNotBlank() &&
+                                        normalized !in failedPosterUrls &&
+                                        !isLikelyBadPosterUrl(normalized) &&
+                                        verifyPosterReachable(normalized)
+                                    ) {
                                         return@withContext normalized
                                     }
                                 }
@@ -3268,13 +4461,21 @@ class CineverseRepository(context: Context) {
                                     httpClient.newCall(sumReq).execute().use { sumResp ->
                                         if (sumResp.isSuccessful) {
                                             val sumJson = JSONObject(sumResp.body?.string().orEmpty())
-                                            val src = sanitizePosterUrl(
-                                                sumJson.optJSONObject("thumbnail")?.optString("source", "")
-                                                    ?: sumJson.optJSONObject("originalimage")?.optString("source", "")
-                                                    ?: ""
-                                            )
-                                            if (src.isNotBlank() && src !in failedPosterUrls && verifyPosterReachable(src)) {
-                                                return@withContext src
+                                            val sumTitle = sumJson.optString("title", "")
+                                            val sumDesc = sumJson.optString("description", "") + " " + sumJson.optString("extract", "")
+                                            if (isTitleRelevantMatch(cleanTitle, sumTitle) && isFilmOrSeriesSummary(sumDesc)) {
+                                                val src = sanitizePosterUrl(
+                                                    sumJson.optJSONObject("thumbnail")?.optString("source", "")
+                                                        ?: sumJson.optJSONObject("originalimage")?.optString("source", "")
+                                                        ?: ""
+                                                )
+                                                if (src.isNotBlank() &&
+                                                    src !in failedPosterUrls &&
+                                                    !isLikelyBadPosterUrl(src) &&
+                                                    verifyPosterReachable(src)
+                                                ) {
+                                                    return@withContext src
+                                                }
                                             }
                                         }
                                     }
@@ -3286,35 +4487,6 @@ class CineverseRepository(context: Context) {
             } catch (e: Exception) {
                 Log.w("CineverseRepo", "Wiki REST poster fallback ($queryStr): ${e.message}")
             }
-        }
-
-        // MediaWiki generator=search + pageimages fallback (catches titles missing REST thumbnails)
-        try {
-            val q = URLEncoder.encode("$cleanTitle film", "UTF-8")
-            val mwUrl = "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=$q&gsrlimit=4&prop=pageimages&piprop=thumbnail&pithumbsize=600&format=json"
-            val req = Request.Builder()
-                .url(mwUrl)
-                .header("User-Agent", "Cineverse/2.0 (https://cineverse.app; contact@cineverse.app) Android")
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val pagesObj = JSONObject(resp.body?.string().orEmpty())
-                        .optJSONObject("query")
-                        ?.optJSONObject("pages")
-                    if (pagesObj != null) {
-                        val keys = pagesObj.keys()
-                        while (keys.hasNext()) {
-                            val page = pagesObj.optJSONObject(keys.next())
-                            val src = sanitizePosterUrl(page?.optJSONObject("thumbnail")?.optString("source", "") ?: "")
-                            if (src.isNotBlank() && src !in failedPosterUrls && verifyPosterReachable(src)) {
-                                return@withContext src
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w("CineverseRepo", "MediaWiki pageimages fallback note: ${e.message}")
         }
         ""
     }
@@ -3785,6 +4957,21 @@ class CineverseRepository(context: Context) {
                 listOf(director)
             }
 
+            val genresRaw = json.optString("genres", "")
+            val parsedGenres = if (genresRaw.isNotBlank()) {
+                genresRaw.split(",").map { it.trim() }.filter { it.isNotBlank() }
+            } else {
+                emptyList()
+            }
+            val resolvedGenres = phase6Engine.resolveCanonicalGenres(
+                title = title,
+                existingGenres = parsedGenres,
+                synopsis = synopsis,
+                director = director,
+                mainCast = castList,
+                contentType = contentType
+            )
+
             val wikiPoster = fetchWikipediaMoviePoster(title, year)
             val posterUrl = wikiPoster.ifBlank { resolveBestPoster(title, year, "") }
             val qList = if (quote.isNotBlank()) listOf(Quote(quote, speaker)) else emptyList()
@@ -3801,7 +4988,7 @@ class CineverseRepository(context: Context) {
                 bannerUrl = posterUrl,
                 synopsis = synopsis,
                 runtime = if (contentType == "Movie") "2h 15m" else "Series",
-                genres = listOf("Cinema", "Drama", contentType),
+                genres = resolvedGenres,
                 language = "Original Language",
                 country = "Global",
                 publicRating = rating,
@@ -3857,6 +5044,7 @@ class CineverseRepository(context: Context) {
             put("rewatchCount", movie.rewatchCount)
             put("lastWatchedTimestamp", movie.lastWatchedTimestamp)
             put("signatureColorHex", movie.signatureColorHex)
+            put("isLocked", movie.isLocked)
 
             val qArray = JSONArray()
             movie.quotesList.forEach { q ->
@@ -3895,6 +5083,17 @@ class CineverseRepository(context: Context) {
             qList.add(defaultQuote)
         }
         val parsedTitle = json.optString("title", "")
+        val parsedContentType = json.optString("contentType", "Movie")
+        val parsedSynopsis = json.optString("synopsis", "")
+        val parsedDirector = json.optString("director", "")
+        val canonicalGenres = phase6Engine.resolveCanonicalGenres(
+            title = parsedTitle,
+            existingGenres = genres,
+            synopsis = parsedSynopsis,
+            director = parsedDirector,
+            mainCast = mainCast,
+            contentType = parsedContentType
+        )
 
         return MovieItem(
             id = json.optString("id", ""),
@@ -3902,18 +5101,18 @@ class CineverseRepository(context: Context) {
             originalTitle = json.optString("originalTitle", ""),
             releaseYear = json.optInt("releaseYear", 2024),
             releaseDate = json.optString("releaseDate", ""),
-            contentType = json.optString("contentType", "Movie"),
+            contentType = parsedContentType,
             posterUrl = sanitizePosterUrl(json.optString("posterUrl", "")),
             bannerUrl = sanitizePosterUrl(json.optString("bannerUrl", "")),
-            synopsis = json.optString("synopsis", ""),
+            synopsis = parsedSynopsis,
             runtime = json.optString("runtime", ""),
-            genres = genres,
+            genres = canonicalGenres,
             mainCast = mainCast,
             language = json.optString("language", "English"),
             country = json.optString("country", "Global"),
             publicRating = json.optDouble("publicRating", 8.5),
             publicRatingSource = json.optString("publicRatingSource", "8.5 / 10"),
-            director = json.optString("director", ""),
+            director = parsedDirector,
             directorAvatarUrl = json.optString("directorAvatarUrl", ""),
             composer = phase5Engine.resolveKnownComposer(parsedTitle, json.optString("composer", "")),
             trailerUrl = json.optString("trailerUrl", ""),
@@ -3926,7 +5125,8 @@ class CineverseRepository(context: Context) {
             isUserReviewSpoiler = false,
             rewatchCount = json.optInt("rewatchCount", 1),
             lastWatchedTimestamp = json.optLong("lastWatchedTimestamp", 0L),
-            signatureColorHex = json.optString("signatureColorHex", "#54C8F5")
+            signatureColorHex = json.optString("signatureColorHex", "#54C8F5"),
+            isLocked = json.optBoolean("isLocked", false)
         )
     }
 

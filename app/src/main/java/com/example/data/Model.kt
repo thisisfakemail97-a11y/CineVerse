@@ -64,7 +64,8 @@ data class MovieItem(
     val rewatchCount: Int = 0,
     val lastWatchedTimestamp: Long = 0L,
     val composer: String = "",
-    val signatureColorHex: String = "#54C8F5"
+    val signatureColorHex: String = "#54C8F5",
+    val isLocked: Boolean = false
 ) {
     val effectiveQuotes: List<Quote>
         get() = if (quotesList.isNotEmpty()) quotesList else if (inlineQuote.text.isNotBlank()) listOf(inlineQuote) else emptyList()

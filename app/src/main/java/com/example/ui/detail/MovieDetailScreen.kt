@@ -85,6 +85,8 @@ fun MovieDetailScreen(
     onBack: () -> Unit,
     isInWatchlist: Boolean = false,
     isWatched: Boolean = false,
+    isLocked: Boolean = movie.isLocked,
+    onToggleLocked: ((MovieItem) -> Unit)? = null,
     onToggleWatchlist: (MovieItem) -> Unit = {},
     onLogWatched: (MovieItem, Int, String) -> Unit = { _, _, _ -> },
     onLogRewatch: ((MovieItem, Int, String, String) -> Unit)? = null,
@@ -92,7 +94,7 @@ fun MovieDetailScreen(
     onConnectedMovieSelect: (MovieItem) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val repository = remember { CineverseRepository(context) }
+    val repository = remember { CineverseRepository.getInstance(context) }
     val scrollState = rememberScrollState()
 
     val selectedRegion by repository.selectedRegion.collectAsStateWithLifecycle()
@@ -461,6 +463,19 @@ fun MovieDetailScreen(
                                 repository.markWatched(movie, newRating, newReview)
                             }
                         )
+
+                        if (onToggleLocked != null) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            GlassPillButton(
+                                text = if (isLocked) "In Locked Folder • Remove" else "Move to Locked Folder",
+                                icon = if (isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                isActive = isLocked,
+                                onClick = { onToggleLocked(movie) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("detail_locked_folder_btn")
+                            )
+                        }
                     }
                 }
 

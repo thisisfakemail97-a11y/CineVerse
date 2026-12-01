@@ -1,5 +1,6 @@
 package com.example.ui.home
 
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
 import androidx.compose.animation.expandVertically
@@ -7,42 +8,39 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
-import androidx.compose.material.icons.filled.CheckBox
-import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -54,8 +52,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.CineverseRepository
 import com.example.data.MovieItem
 import com.example.ui.components.GlassCard
+import com.example.ui.components.GlassIconButton
 import com.example.ui.components.GlassPillButton
-import com.example.ui.components.MoviePosterImage
+import com.example.ui.library.LibraryCompactRowCard
+import com.example.ui.library.LibraryIconGridCard
+import com.example.ui.library.LibraryItemCard
+import com.example.ui.library.LibraryViewMode
 import com.example.ui.theme.DeepBlack
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FrostWhite
@@ -63,6 +65,21 @@ import com.example.ui.theme.IcyBlue
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.SteelBlue
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.example.ui.theme.LocalHapticStrength
+import com.example.ui.theme.LocalHapticsEnabled
+import com.example.ui.theme.triggerScaledHapticPulse
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -72,266 +89,366 @@ fun HomeScreen(
     onSearchClick: () -> Unit,
     onMoodClick: () -> Unit,
     onWatchlistClick: () -> Unit,
-    onUpdateRating: (String, Int) -> Unit = { _, _ -> }
+    onUpdateRating: (String, Int) -> Unit = { _, _ -> },
+    onSecretLockedFolderTrigger: () -> Unit = {},
+    onToggleLockMovie: ((MovieItem) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val repository = remember(context) { CineverseRepository(context) }
+    val repository = remember(context) { CineverseRepository.getInstance(context) }
+    val prefs = remember(context) { context.getSharedPreferences("cineverse_vault", Context.MODE_PRIVATE) }
     val coroutineScope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val hapticStrength = LocalHapticStrength.current
 
     val refreshVersion by repository.refreshVersion.collectAsStateWithLifecycle()
     var isRefreshing by remember { mutableStateOf(false) }
 
-    // Configurable Home Grid Columns: 2, 3, 4, or 5 in a row
-    var gridColumns by remember { mutableIntStateOf(2) }
+    // Persistent 6-Mode View Selection for Home Screen (saved separately from Library)
+    var currentViewMode by remember {
+        mutableStateOf(
+            LibraryViewMode.fromName(
+                prefs.getString("home_view_mode", LibraryViewMode.DETAIL.name),
+                LibraryViewMode.DETAIL
+            )
+        )
+    }
+    var showViewModeBar by remember { mutableStateOf(false) }
 
-    // Single & Multi-Select Deletion with Confirmation
+    // Single & Multi-Select Deletion with Confirmation + Rewatch Dialog + Multi-Drag State
     var selectedForDeletionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var activeDraggingAnchorId by remember { mutableStateOf<String?>(null) }
     var movieToDelete by remember { mutableStateOf<MovieItem?>(null) }
     var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
+    var rewatchTargetMovie by remember { mutableStateOf<MovieItem?>(null) }
 
-    val watchlistOnly = remember(userLibrary, refreshVersion) {
-        userLibrary.filter {
+    // Defense-in-depth: Home screen NEVER displays locked movies (even when the Locked Folder is unlocked)
+    val safeHomeLibrary = remember(userLibrary) {
+        userLibrary.filterNot { it.isLocked }
+    }
+    val watchlistOnly = remember(safeHomeLibrary, refreshVersion) {
+        safeHomeLibrary.filter {
             !it.userStatus.equals("Watched", ignoreCase = true) &&
                 !it.userStatus.equals("Dropped", ignoreCase = true)
         }
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "home_search_breath")
-    val searchGlowAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 0.94f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "home_search_glow_alpha"
-    )
+    // Scroll states for all 6 view modes + empty state so bottom pull-up-and-hold works everywhere on Home
+    val emptyScrollState = rememberScrollState()
+    val detailListState = rememberLazyListState()
+    val compactListState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
 
-    val gridSpacing = when (gridColumns) {
-        2 -> 12.dp
-        3 -> 9.dp
-        4 -> 7.dp
-        else -> 5.dp
+    val isAtBottom by remember(currentViewMode, watchlistOnly.size) {
+        derivedStateOf {
+            when {
+                watchlistOnly.isEmpty() -> !emptyScrollState.canScrollForward
+                currentViewMode == LibraryViewMode.DETAIL || currentViewMode == LibraryViewMode.LIST -> !detailListState.canScrollForward
+                currentViewMode == LibraryViewMode.COMPACT -> !compactListState.canScrollForward
+                else -> !gridState.canScrollForward
+            }
+        }
+    }
+    val latestIsAtBottom by rememberUpdatedState(isAtBottom)
+    val latestSecretTrigger by rememberUpdatedState(onSecretLockedFolderTrigger)
+    var isHoldingBottomPullUp by remember { mutableStateOf(false) }
+    var secretHoldProgress by remember { mutableFloatStateOf(0f) }
+
+    // Secret 2.0-second bottom pull-up hold timer:
+    // Silent for first 350ms, discreet progress ring + gentle ticks 0.35s..2.0s, triggers Locked Folder at 2.0s
+    LaunchedEffect(isHoldingBottomPullUp) {
+        if (!isHoldingBottomPullUp) {
+            secretHoldProgress = 0f
+            return@LaunchedEffect
+        }
+        val totalMs = 2000L
+        val stepMs = 25L
+        var elapsed = 0L
+        var tick1 = false
+        var tick2 = false
+        var tick3 = false
+        while (elapsed < totalMs) {
+            delay(stepMs)
+            elapsed += stepMs
+            secretHoldProgress = (elapsed.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+            if (hapticsEnabled && hapticStrength > 0.005f) {
+                if (!tick1 && elapsed >= 650L) {
+                    tick1 = true
+                    if (!triggerScaledHapticPulse(context, hapticStrength * 0.45f)) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                } else if (!tick2 && elapsed >= 1200L) {
+                    tick2 = true
+                    if (!triggerScaledHapticPulse(context, hapticStrength * 0.65f)) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                } else if (!tick3 && elapsed >= 1700L) {
+                    tick3 = true
+                    if (!triggerScaledHapticPulse(context, hapticStrength * 0.85f)) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                }
+            }
+        }
+        if (hapticsEnabled && hapticStrength > 0.005f) {
+            if (!triggerScaledHapticPulse(context, hapticStrength, isLongPress = true)) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            }
+        }
+        isHoldingBottomPullUp = false
+        secretHoldProgress = 0f
+        latestSecretTrigger()
     }
 
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = {
-            coroutineScope.launch {
-                isRefreshing = true
-                try {
-                    repository.refreshFromBackend()
-                } finally {
-                    isRefreshing = false
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp)
+    ) {
+        Spacer(modifier = Modifier.height(14.dp))
+
+        // Header: Watchlist Title + All Button + View Mode Button + AI Mood Button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
+                Text(
+                    text = "Watchlist",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.3.sp
+                    ),
+                    color = FrostWhite,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${watchlistOnly.size} queued • ${currentViewMode.label}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SteelBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassIconButton(
+                    icon = currentViewMode.icon,
+                    contentDescription = "Change View Mode (${currentViewMode.label})",
+                    size = 44.dp,
+                    tint = if (showViewModeBar || currentViewMode != LibraryViewMode.DETAIL) ElectricCyan else FrostWhite,
+                    onClick = { showViewModeBar = !showViewModeBar },
+                    modifier = Modifier.testTag("toggle_home_view_mode_btn")
+                )
+
+                GlassPillButton(
+                    text = "All (${safeHomeLibrary.size})",
+                    icon = Icons.Default.Bookmark,
+                    compact = true,
+                    isActive = safeHomeLibrary.isNotEmpty(),
+                    onClick = onWatchlistClick
+                )
+
+                PlasmaMoodTriggerButton(
+                    onClick = onMoodClick
+                )
+            }
+        }
+
+        // Persistent 6-Mode View Switcher Bar (Detail, List, Compact, Large/Medium/Small Icons)
+        AnimatedVisibility(
+            visible = showViewModeBar,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("home_view_mode_bar"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LibraryViewMode.entries.forEach { mode ->
+                    GlassPillButton(
+                        text = mode.label,
+                        icon = mode.icon,
+                        compact = true,
+                        isActive = currentViewMode == mode,
+                        onClick = {
+                            currentViewMode = mode
+                            prefs.edit().putString("home_view_mode", mode.name).apply()
+                        },
+                        modifier = Modifier.testTag("home_view_mode_${mode.name.lowercase()}")
+                    )
                 }
             }
-        },
-        modifier = Modifier.fillMaxSize()
-    ) {
-        LazyVerticalStaggeredGrid(
-            columns = StaggeredGridCells.Fixed(gridColumns),
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Centered Search Bar
+        GlassCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .testTag("home_centered_search_button"),
+            cornerRadius = 18.dp,
+            borderWidth = 1.4.dp,
+            onClick = onSearchClick
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Search,
+                    contentDescription = "Search",
+                    tint = ElectricCyan,
+                    modifier = Modifier.requiredSize(22.dp)
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = "Search movies, series or reel URL...",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                    color = SteelBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Batch Multi-Select Delete Bar
+        AnimatedVisibility(
+            visible = selectedForDeletionIds.isNotEmpty(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .testTag("home_batch_delete_bar"),
+                cornerRadius = 14.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${selectedForDeletionIds.size} selected",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = FrostWhite
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(
+                            onClick = {
+                                selectedForDeletionIds = watchlistOnly.map { it.id }.toSet()
+                            }
+                        ) {
+                            Text("Select All", color = IcyBlue, fontSize = 12.sp)
+                        }
+                        TextButton(onClick = { selectedForDeletionIds = emptySet() }) {
+                            Text("Clear", color = SteelBlue, fontSize = 12.sp)
+                        }
+                        GlassPillButton(
+                            text = "Delete (${selectedForDeletionIds.size})",
+                            icon = Icons.Default.DeleteOutline,
+                            compact = true,
+                            isActive = true,
+                            onClick = { showBatchDeleteConfirmDialog = true },
+                            modifier = Modifier.testTag("home_delete_selected_btn")
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                // Secret Locked Folder Gesture: Pull up and hold steadily for 2.0 seconds below the end of the movies list
+                .pointerInput(Unit) {
+                    val pullUpThresholdPx = 36.dp.toPx()
+                    awaitPointerEventScope {
+                        var startY: Float? = null
+                        var startX: Float? = null
+                        var armedFromBottom = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                            val change = event.changes.firstOrNull() ?: continue
+                            if (change.pressed) {
+                                if (startY == null) {
+                                    startY = change.position.y
+                                    startX = change.position.x
+                                    armedFromBottom = latestIsAtBottom
+                                } else {
+                                    if (!armedFromBottom && latestIsAtBottom) {
+                                        // User scrolled to the end of the list during the drag and continues pulling up
+                                        startY = change.position.y
+                                        startX = change.position.x
+                                        armedFromBottom = true
+                                    }
+                                    if (armedFromBottom && latestIsAtBottom) {
+                                        val pullUpPx = (startY ?: change.position.y) - change.position.y
+                                        val horizPx = kotlin.math.abs(change.position.x - (startX ?: change.position.x))
+                                        isHoldingBottomPullUp = pullUpPx >= pullUpThresholdPx && pullUpPx >= horizPx * 1.15f
+                                    } else {
+                                        isHoldingBottomPullUp = false
+                                    }
+                                }
+                            } else {
+                                startY = null
+                                startX = null
+                                armedFromBottom = false
+                                isHoldingBottomPullUp = false
+                            }
+                        }
+                    }
+                }
+        ) {
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                coroutineScope.launch {
+                    isRefreshing = true
+                    try {
+                        repository.refreshFromBackend()
+                    } finally {
+                        isRefreshing = false
+                    }
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
-                .testTag("home_watchlist_waterfall_grid"),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 14.dp,
-                bottom = 120.dp
-            ),
-            verticalItemSpacing = gridSpacing,
-            horizontalArrangement = Arrangement.spacedBy(gridSpacing)
+                .testTag("home_watchlist_waterfall_grid")
         ) {
-            // Minimal Header, Search Bar, and Grid Column Selector (2, 3, 4, 5 in a row)
-            item(span = StaggeredGridItemSpan.FullLine) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp)
-                        ) {
-                            Text(
-                                text = "Watchlist",
-                                style = MaterialTheme.typography.headlineSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.3.sp
-                                ),
-                                color = FrostWhite,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${watchlistOnly.size} queued • ${gridColumns} per row",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SteelBlue,
-                                maxLines = 1
-                            )
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            GlassPillButton(
-                                text = "All (${userLibrary.size})",
-                                icon = Icons.Default.Bookmark,
-                                isActive = userLibrary.isNotEmpty(),
-                                onClick = onWatchlistClick
-                            )
-                            PlasmaMoodTriggerButton(
-                                onClick = onMoodClick
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    GlassCard(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp)
-                            .testTag("home_centered_search_button"),
-                        cornerRadius = 18.dp,
-                        borderWidth = 1.4.dp,
-                        onClick = onSearchClick
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "Search",
-                                tint = ElectricCyan,
-                                modifier = Modifier
-                                    .requiredSize(22.dp)
-                                    .graphicsLayer { alpha = searchGlowAlpha }
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = "Search movies, series or reel URL...",
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                                color = SteelBlue,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Grid Column Selector: 2, 3, 4, or 5 in a row
-                    val barOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("home_grid_column_selector"),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.GridView,
-                                contentDescription = "Grid Columns",
-                                tint = ElectricCyan,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Grid Layout:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = IcyBlue
-                            )
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(2, 3, 4, 5).forEach { colCount ->
-                                val isSelected = gridColumns == colCount
-                                Box(
-                                    modifier = Modifier
-                                        .height(32.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (isSelected) ElectricCyan.copy(alpha = (0.32f * barOpacity).coerceIn(0f, 1f))
-                                            else Color(0xFF142336).copy(alpha = (0.85f * barOpacity).coerceIn(0f, 1f))
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (isSelected) ElectricCyan else IcyBlue.copy(alpha = 0.28f),
-                                            RoundedCornerShape(10.dp)
-                                        )
-                                        .clickable { gridColumns = colCount }
-                                        .padding(horizontal = 10.dp)
-                                        .testTag("home_grid_col_$colCount"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "${colCount}x",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                        ),
-                                        color = if (isSelected) FrostWhite else SteelBlue
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Batch Multi-Select Delete Bar
-                    AnimatedVisibility(
-                        visible = selectedForDeletionIds.isNotEmpty(),
-                        enter = expandVertically() + fadeIn(),
-                        exit = shrinkVertically() + fadeOut()
-                    ) {
-                        GlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp)
-                                .testTag("home_batch_delete_bar"),
-                            cornerRadius = 14.dp
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "${selectedForDeletionIds.size} selected",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = FrostWhite
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = { selectedForDeletionIds = emptySet() }) {
-                                        Text("Clear", color = SteelBlue, fontSize = 12.sp)
-                                    }
-                                    GlassPillButton(
-                                        text = "Delete (${selectedForDeletionIds.size})",
-                                        icon = Icons.Default.DeleteOutline,
-                                        compact = true,
-                                        isActive = true,
-                                        onClick = { showBatchDeleteConfirmDialog = true },
-                                        modifier = Modifier.testTag("home_delete_selected_btn")
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                }
-            }
-
             if (watchlistOnly.isEmpty()) {
-                item(span = StaggeredGridItemSpan.FullLine) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(emptyScrollState),
+                    contentAlignment = Alignment.TopCenter
+                ) {
                     GlassCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -359,7 +476,7 @@ fun HomeScreen(
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = "Search for movies or paste a reel link to start filling your waterfall grid.",
+                                text = "Search for movies or paste a reel link to start filling your personal Watchlist.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SteelBlue,
                                 textAlign = TextAlign.Center,
@@ -376,47 +493,239 @@ fun HomeScreen(
                     }
                 }
             } else {
-                itemsIndexed(watchlistOnly, key = { _, movie -> movie.id }) { index, movie ->
-                    val staggerRatio = if (gridColumns == 2) {
-                        when (index % 4) {
-                            0 -> 0.67f
-                            1 -> 0.76f
-                            2 -> 0.72f
-                            else -> 0.65f
-                        }
-                    } else {
-                        0.68f
+                val visibleWatchlistIds = remember(watchlistOnly) { watchlistOnly.map { it.id } }
+
+                fun handleGatherHomeSelected(anchorMovie: MovieItem) {
+                    if (selectedForDeletionIds.isNotEmpty()) {
+                        val nextSelected = selectedForDeletionIds + anchorMovie.id
+                        selectedForDeletionIds = nextSelected
+                        repository.gatherSelectedLibraryItemsToAnchor(anchorMovie.id, nextSelected)
                     }
-                    val isChecked = movie.id in selectedForDeletionIds
-                    WaterfallWatchlistCard(
-                        movie = movie,
-                        gridColumns = gridColumns,
-                        posterAspectRatio = staggerRatio,
-                        isSelectedForDeletion = isChecked,
-                        onToggleSelectForDeletion = {
-                            selectedForDeletionIds = if (isChecked) {
-                                selectedForDeletionIds - movie.id
-                            } else {
-                                selectedForDeletionIds + movie.id
-                            }
-                        },
-                        onClick = { onMovieClick(movie) },
-                        onToggleWatchlist = {
-                            if (movie.userStatus.equals("Watchlist", ignoreCase = true)) {
-                                movieToDelete = movie
-                            } else {
-                                repository.addToWatchlist(movie)
-                            }
-                        },
-                        onDeleteClick = { movieToDelete = movie },
-                        onMarkWatched = {
-                            val nextRating = movie.userRating.coerceAtLeast(8)
-                            repository.markWatched(movie, rating = nextRating)
-                            onUpdateRating(movie.id, nextRating)
-                        }
+                }
+
+                fun handleReorderHomeMovie(anchorMovie: MovieItem, stepDelta: Int) {
+                    repository.moveLibraryItemsByStep(
+                        anchorMovieId = anchorMovie.id,
+                        selectedMovieIds = selectedForDeletionIds,
+                        stepDelta = stepDelta,
+                        visibleMovieIds = visibleWatchlistIds
                     )
                 }
+
+                when (currentViewMode) {
+                    LibraryViewMode.DETAIL, LibraryViewMode.LIST -> {
+                        val isCompactList = currentViewMode == LibraryViewMode.LIST
+                        LazyColumn(
+                            state = detailListState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 120.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (isCompactList) 8.dp else 12.dp)
+                        ) {
+                            itemsIndexed(
+                                items = watchlistOnly,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> currentViewMode.name }
+                            ) { index, movie ->
+                                val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
+                                LibraryItemCard(
+                                    movie = movie,
+                                    isCompactList = isCompactList,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForDeletionIds = if (isChecked) {
+                                            selectedForDeletionIds - movie.id
+                                        } else {
+                                            selectedForDeletionIds + movie.id
+                                        }
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = {
+                                        val nextRating = movie.userRating.coerceAtLeast(8)
+                                        repository.markWatched(movie, rating = nextRating)
+                                        onUpdateRating(movie.id, nextRating)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.updateStatus(movie.id, "Watchlist")
+                                    },
+                                    onMoveDropped = {
+                                        repository.updateStatus(movie.id, "Dropped")
+                                    },
+                                    onRewatch = { rewatchTargetMovie = movie },
+                                    onSliderRatingChange = { newRating ->
+                                        repository.updateRating(movie.id, newRating)
+                                        onUpdateRating(movie.id, newRating)
+                                    },
+                                    onRemove = { movieToDelete = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherHomeSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderHomeMovie(movie, stepDelta) },
+                                    cardTagPrefix = "watchlist_waterfall_card_",
+                                    staggerIndex = index
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.COMPACT -> {
+                        LazyColumn(
+                            state = compactListState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("home_compact_list"),
+                            contentPadding = PaddingValues(bottom = 120.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            itemsIndexed(
+                                items = watchlistOnly,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> "COMPACT_ROW" }
+                            ) { index, movie ->
+                                val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
+                                LibraryCompactRowCard(
+                                    movie = movie,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForDeletionIds = if (isChecked) {
+                                            selectedForDeletionIds - movie.id
+                                        } else {
+                                            selectedForDeletionIds + movie.id
+                                        }
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = {
+                                        val nextRating = movie.userRating.coerceAtLeast(8)
+                                        repository.markWatched(movie, rating = nextRating)
+                                        onUpdateRating(movie.id, nextRating)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.updateStatus(movie.id, "Watchlist")
+                                    },
+                                    onRewatch = { rewatchTargetMovie = movie },
+                                    onRemove = { movieToDelete = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherHomeSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderHomeMovie(movie, stepDelta) },
+                                    cardTagPrefix = "watchlist_waterfall_card_",
+                                    staggerIndex = index
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.LARGE_ICONS, LibraryViewMode.MEDIUM_ICONS, LibraryViewMode.SMALL_ICONS -> {
+                        val columns = when (currentViewMode) {
+                            LibraryViewMode.LARGE_ICONS -> 2
+                            LibraryViewMode.MEDIUM_ICONS -> 3
+                            LibraryViewMode.SMALL_ICONS -> 4
+                            else -> 2
+                        }
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(columns),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("home_icon_grid_$columns"),
+                            contentPadding = PaddingValues(bottom = 120.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            itemsIndexed(
+                                items = watchlistOnly,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> "ICON_GRID_$columns" }
+                            ) { index, movie ->
+                                val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
+                                LibraryIconGridCard(
+                                    movie = movie,
+                                    columns = columns,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForDeletionIds = if (isChecked) {
+                                            selectedForDeletionIds - movie.id
+                                        } else {
+                                            selectedForDeletionIds + movie.id
+                                        }
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = {
+                                        val nextRating = movie.userRating.coerceAtLeast(8)
+                                        repository.markWatched(movie, rating = nextRating)
+                                        onUpdateRating(movie.id, nextRating)
+                                    },
+                                    onMoveWatchlist = {
+                                        repository.updateStatus(movie.id, "Watchlist")
+                                    },
+                                    onRemove = { movieToDelete = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherHomeSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderHomeMovie(movie, stepDelta) },
+                                    cardTagPrefix = "watchlist_waterfall_card_",
+                                    staggerIndex = index
+                                )
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        // Discreet radial progress ring (only visible after 350ms of continuous bottom pull-up hold)
+        val ringVisualProgress = ((secretHoldProgress - 0.175f) / 0.825f).coerceIn(0f, 1f)
+        if (ringVisualProgress > 0f) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 114.dp)
+                    .size(44.dp)
+                    .testTag("home_secret_hold_ring"),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val strokeW = 3.dp.toPx()
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.14f * ringVisualProgress),
+                        style = Stroke(width = strokeW)
+                    )
+                    drawArc(
+                        color = ElectricCyan.copy(alpha = (0.35f + 0.65f * ringVisualProgress).coerceIn(0f, 1f)),
+                        startAngle = -90f,
+                        sweepAngle = 360f * ringVisualProgress,
+                        useCenter = false,
+                        style = Stroke(width = strokeW, cap = StrokeCap.Round)
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = ElectricCyan.copy(alpha = (0.35f + 0.65f * ringVisualProgress).coerceIn(0f, 1f)),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
         }
     }
 
@@ -488,271 +797,92 @@ fun HomeScreen(
             }
         )
     }
-}
 
-/**
- * Adaptive Poster + Title + Squircle Action Bar card for 2, 3, 4, or 5 columns per row,
- * with small Dustbin icon and selection Checkbox.
- */
-@Composable
-fun WaterfallWatchlistCard(
-    movie: MovieItem,
-    gridColumns: Int = 2,
-    posterAspectRatio: Float = 0.68f,
-    isSelectedForDeletion: Boolean = false,
-    onToggleSelectForDeletion: () -> Unit = {},
-    onClick: () -> Unit,
-    onToggleWatchlist: () -> Unit,
-    onDeleteClick: () -> Unit = {},
-    onMarkWatched: () -> Unit
-) {
-    val sigColor = remember(movie.signatureColorHex) {
-        try {
-            Color(android.graphics.Color.parseColor(movie.signatureColorHex))
-        } catch (_: Exception) {
-            ElectricCyan
+    // Rewatch Dialog for Home Screen
+    if (rewatchTargetMovie != null) {
+        val target = rewatchTargetMovie!!
+        var sessionSliderValue by remember(target.id) {
+            mutableFloatStateOf((if (target.userRating in 1..10) target.userRating else 8).toFloat())
         }
-    }
+        val sessionRating = sessionSliderValue.roundToInt().coerceIn(1, 10)
+        var sessionNotes by remember { mutableStateOf("") }
+        val dateToday = remember { SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date()) }
 
-    val isWatched = movie.userStatus.equals("Watched", ignoreCase = true)
-    val isInWatchlist = movie.userStatus.equals("Watchlist", ignoreCase = true)
-    val glassTransparency = com.example.ui.theme.LocalGlassTransparency.current.coerceIn(0f, 1f)
-    val opacityFactor = (1f - glassTransparency).coerceIn(0f, 1f)
-    val rimFactor = (0.25f + 0.75f * opacityFactor).coerceIn(0f, 1f)
-
-    val cardCorner = when (gridColumns) {
-        2 -> 18.dp
-        3 -> 14.dp
-        4 -> 11.dp
-        else -> 9.dp
-    }
-    val actionSquircleCorner = when (gridColumns) {
-        2 -> 13.dp
-        3 -> 10.dp
-        else -> 8.dp
-    }
-    val actionSquircleShape = RoundedCornerShape(actionSquircleCorner)
-    val actionHeight = when (gridColumns) {
-        2 -> 44.dp
-        3 -> 36.dp
-        4 -> 30.dp
-        else -> 26.dp
-    }
-    val titleFontSize = when (gridColumns) {
-        2 -> 13.5.sp
-        3 -> 11.5.sp
-        4 -> 10.sp
-        else -> 9.sp
-    }
-    val contentPad = when (gridColumns) {
-        2 -> 10.dp
-        3 -> 7.dp
-        4 -> 5.dp
-        else -> 4.dp
-    }
-    val overlayIconBoxSize = when (gridColumns) {
-        2 -> 28.dp
-        3 -> 24.dp
-        else -> 20.dp
-    }
-
-    GlassCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("watchlist_waterfall_card_${movie.id}"),
-        cornerRadius = cardCorner,
-        borderWidth = 1.2.dp,
-        onClick = onClick
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(posterAspectRatio)
-            ) {
-                MoviePosterImage(
-                    posterUrl = movie.posterUrl,
-                    title = movie.title,
-                    signatureColorHex = movie.signatureColorHex,
-                    releaseYear = movie.releaseYear,
-                    movieId = movie.id,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, DeepBlack.copy(alpha = 0.58f * opacityFactor)),
-                                startY = 140f
-                            )
+        AlertDialog(
+            onDismissRequest = { rewatchTargetMovie = null },
+            containerColor = MidnightNavy,
+            title = {
+                Text("Log Rewatch #${target.rewatchCount.coerceAtLeast(1) + 1}", color = FrostWhite)
+            },
+            text = {
+                Column {
+                    Text(
+                        text = "Recording a new viewing session for ${target.title}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SteelBlue
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Session Rating:", color = FrostWhite, style = MaterialTheme.typography.labelMedium)
+                        Text("$sessionRating / 10", color = ElectricCyan, style = MaterialTheme.typography.titleMedium)
+                    }
+                    Slider(
+                        value = sessionSliderValue,
+                        onValueChange = { sessionSliderValue = it },
+                        valueRange = 1f..10f,
+                        steps = 8,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = ElectricCyan,
+                            activeTrackColor = ElectricCyan,
+                            inactiveTrackColor = SteelBlue.copy(alpha = 0.3f)
                         )
-                )
-
-                // Top-left checkbox + Top-right small dustbin icon
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Viewing Notes (Optional):", color = FrostWhite, style = MaterialTheme.typography.labelSmall)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = sessionNotes,
+                        onValueChange = { sessionNotes = it },
+                        placeholder = { Text("Did you notice something new this viewing?") },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = SteelBlue,
+                            focusedTextColor = FrostWhite,
+                            unfocusedTextColor = FrostWhite
+                        ),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        repository.logRewatch(target, sessionRating, sessionNotes, dateToday)
+                        rewatchTargetMovie = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(overlayIconBoxSize)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(DeepBlack.copy(alpha = 0.65f))
-                            .clickable { onToggleSelectForDeletion() }
-                            .testTag("home_select_checkbox_${movie.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isSelectedForDeletion) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                            contentDescription = "Select ${movie.title}",
-                            tint = if (isSelectedForDeletion) ElectricCyan else FrostWhite,
-                            modifier = Modifier.size(if (gridColumns >= 4) 13.dp else 16.dp)
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .size(overlayIconBoxSize)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(DeepBlack.copy(alpha = 0.65f))
-                            .clickable { onDeleteClick() }
-                            .testTag("home_dustbin_btn_${movie.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Remove ${movie.title}",
-                            tint = Color(0xFFFF6B6B),
-                            modifier = Modifier.size(if (gridColumns >= 4) 13.dp else 16.dp)
-                        )
-                    }
+                    Text("Record Rewatch", color = DeepBlack)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { rewatchTargetMovie = null }) {
+                    Text("Cancel", color = FrostWhite)
                 }
             }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = contentPad, vertical = contentPad)
-            ) {
-                Text(
-                    text = movie.title,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontSize = titleFontSize,
-                        lineHeight = (titleFontSize.value + 3f).sp,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    color = FrostWhite,
-                    maxLines = if (gridColumns >= 4) 1 else 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                Spacer(modifier = Modifier.height(if (gridColumns >= 4) 5.dp else 8.dp))
-
-                // Adaptive Squircle Action Bar
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(if (gridColumns >= 4) 4.dp else 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // Squircle Watched toggle
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(actionHeight)
-                            .clip(actionSquircleShape)
-                            .background(
-                                if (isWatched) Color(0xFF00F5D4).copy(alpha = (0.30f * opacityFactor).coerceIn(0f, 1f))
-                                else Color(0xFF17273B).copy(alpha = (0.94f * opacityFactor).coerceIn(0f, 1f))
-                            )
-                            .drawWithContent {
-                                drawContent()
-                                val rPx = actionSquircleCorner.toPx()
-                                val sw = 1.15.dp.toPx()
-                                drawRoundRect(
-                                    color = if (isWatched) Color(0xFF00F5D4).copy(alpha = rimFactor) else IcyBlue.copy(alpha = 0.42f * rimFactor),
-                                    topLeft = Offset(sw / 2f, sw / 2f),
-                                    size = Size(size.width - sw, size.height - sw),
-                                    cornerRadius = CornerRadius(rPx, rPx),
-                                    style = Stroke(width = sw)
-                                )
-                            }
-                            .clickable { onMarkWatched() }
-                            .padding(horizontal = if (gridColumns >= 4) 2.dp else 8.dp)
-                            .testTag("card_watched_btn_${movie.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = if (isWatched) Icons.Default.CheckCircle else Icons.Outlined.CheckCircle,
-                                contentDescription = "Mark Watched",
-                                tint = if (isWatched) Color(0xFF00F5D4) else FrostWhite,
-                                modifier = Modifier.requiredSize(if (gridColumns >= 4) 13.dp else 17.dp)
-                            )
-                            if (gridColumns <= 3) {
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Watch",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontSize = if (gridColumns == 3) 10.sp else 12.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = FrostWhite,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Clip
-                                )
-                            }
-                        }
-                    }
-
-                    // Squircle Save / Saved toggle
-                    Box(
-                        modifier = Modifier
-                            .size(actionHeight)
-                            .clip(actionSquircleShape)
-                            .background(
-                                if (isInWatchlist) sigColor.copy(alpha = (0.28f * opacityFactor).coerceIn(0f, 1f))
-                                else Color(0xFF17273B).copy(alpha = (0.94f * opacityFactor).coerceIn(0f, 1f))
-                            )
-                            .drawWithContent {
-                                drawContent()
-                                val rPx = actionSquircleCorner.toPx()
-                                val sw = 1.15.dp.toPx()
-                                drawRoundRect(
-                                    color = if (isInWatchlist) ElectricCyan.copy(alpha = rimFactor) else IcyBlue.copy(alpha = 0.42f * rimFactor),
-                                    topLeft = Offset(sw / 2f, sw / 2f),
-                                    size = Size(size.width - sw, size.height - sw),
-                                    cornerRadius = CornerRadius(rPx, rPx),
-                                    style = Stroke(width = sw)
-                                )
-                            }
-                            .clickable { onToggleWatchlist() }
-                            .testTag("card_watchlist_btn_${movie.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isInWatchlist) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                            contentDescription = if (isInWatchlist) "Saved in Watchlist" else "Save to Watchlist",
-                            tint = if (isInWatchlist) ElectricCyan else FrostWhite,
-                            modifier = Modifier.requiredSize(if (gridColumns >= 4) 14.dp else 20.dp)
-                        )
-                    }
-                }
-            }
-        }
+        )
     }
 }
 
 /**
- * Distinct Glowing Squircle Plasma Mood Button with `Icons.Default.Psychology`.
+ * Animated Squircle Plasma Mood Button with rotating plasma ring, orbiting light node,
+ * and breathing neon halo around `Icons.Default.Psychology`.
  */
 @Composable
 fun PlasmaMoodTriggerButton(
@@ -760,34 +890,33 @@ fun PlasmaMoodTriggerButton(
 ) {
     val glassTransparency = com.example.ui.theme.LocalGlassTransparency.current.coerceIn(0f, 1f)
     val opacityFactor = (1f - glassTransparency).coerceIn(0f, 1f)
-    val rimFactor = (0.25f + 0.75f * opacityFactor).coerceIn(0f, 1f)
-    val infiniteTransition = rememberInfiniteTransition(label = "plasma_trigger")
-    val breathAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "plasma_breath_alpha"
-    )
+    val rimFactor = (0.30f + 0.70f * opacityFactor).coerceIn(0f, 1f)
+    val squircleCorner = 15.dp
+    val squircleShape = remember { RoundedCornerShape(squircleCorner) }
 
-    val rotAngle by infiniteTransition.animateFloat(
+    val infiniteTransition = rememberInfiniteTransition(label = "plasma_mood_btn_anim")
+    val ringAngleDeg by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
+            animation = tween(durationMillis = 3400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "plasma_rot_angle"
+        label = "plasma_mood_ring_angle"
     )
-
-    val squircleCorner = 15.dp
-    val squircleShape = RoundedCornerShape(squircleCorner)
+    val breathPulse by infiniteTransition.animateFloat(
+        initialValue = 0.82f,
+        targetValue = 1.22f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1650, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "plasma_mood_breath"
+    )
 
     Box(
         modifier = Modifier
-            .size(48.dp)
+            .size(44.dp)
             .clip(squircleShape)
             .testTag("ai_mood_orb_button")
             .clickable { onClick() },
@@ -795,46 +924,102 @@ fun PlasmaMoodTriggerButton(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val rPx = squircleCorner.toPx()
+            val rad = Math.toRadians(ringAngleDeg.toDouble())
+            val cosA = kotlin.math.cos(rad).toFloat()
+            val sinA = kotlin.math.sin(rad).toFloat()
+            val reach = size.maxDimension * 0.72f
+
+            // Breathing plasma core background
             drawRoundRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        Color(0xFFD500F9).copy(alpha = 0.45f * breathAlpha * opacityFactor),
-                        Color(0xFF00E5FF).copy(alpha = 0.28f * breathAlpha * opacityFactor),
-                        Color(0xFF0A111D).copy(alpha = 0.94f * opacityFactor)
+                        Color(0xFFD500F9).copy(alpha = (0.50f * opacityFactor * breathPulse).coerceIn(0f, 1f)),
+                        Color(0xFF00E5FF).copy(alpha = (0.32f * opacityFactor * breathPulse).coerceIn(0f, 1f)),
+                        Color(0xFF0A111D).copy(alpha = (0.94f * opacityFactor).coerceIn(0f, 1f))
                     ),
-                    center = center,
-                    radius = size.maxDimension * 0.72f
+                    center = Offset(
+                        x = center.x + cosA * 3.dp.toPx(),
+                        y = center.y + sinA * 3.dp.toPx()
+                    ),
+                    radius = size.maxDimension * 0.68f * breathPulse
                 ),
                 cornerRadius = CornerRadius(rPx, rPx)
             )
-            rotate(rotAngle, pivot = center) {
-                val sw = 2.dp.toPx()
-                val effRim = breathAlpha * rimFactor
-                drawRoundRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            Color(0xFF00F5D4).copy(alpha = effRim),
-                            Color(0xFF00E5FF).copy(alpha = effRim),
-                            Color(0xFFD500F9).copy(alpha = effRim),
-                            Color(0xFF4361EE).copy(alpha = effRim)
-                        ),
-                        start = Offset(0f, 0f),
-                        end = Offset(size.width, size.height)
+
+            // Rotating inner orbital ring around the icon
+            val innerRingRadius = size.minDimension * 0.34f * (0.94f + 0.08f * (breathPulse - 0.82f))
+            drawCircle(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = (0.78f * rimFactor).coerceIn(0f, 1f)),
+                        Color(0xFF00F5D4).copy(alpha = (0.85f * rimFactor).coerceIn(0f, 1f)),
+                        Color(0xFFD500F9).copy(alpha = (0.85f * rimFactor).coerceIn(0f, 1f)),
+                        Color.Transparent
                     ),
-                    topLeft = Offset(sw / 2f, sw / 2f),
-                    size = Size(size.width - sw, size.height - sw),
-                    cornerRadius = CornerRadius(rPx, rPx),
-                    style = Stroke(width = sw)
-                )
-            }
+                    start = Offset(center.x - cosA * innerRingRadius, center.y - sinA * innerRingRadius),
+                    end = Offset(center.x + cosA * innerRingRadius, center.y + sinA * innerRingRadius)
+                ),
+                radius = innerRingRadius,
+                center = center,
+                style = Stroke(width = 1.35.dp.toPx())
+            )
+
+            // Orbiting luminous particle on the ring
+            val orbiterPos = Offset(
+                x = center.x + cosA * innerRingRadius,
+                y = center.y + sinA * innerRingRadius
+            )
+            drawCircle(
+                color = Color(0xFF00F5D4).copy(alpha = (0.92f * rimFactor).coerceIn(0f, 1f)),
+                radius = 2.4.dp.toPx() * breathPulse,
+                center = orbiterPos
+            )
+
+            // Rotating & breathing outer squircle plasma border
+            val sw = 1.95.dp.toPx() * (0.92f + 0.14f * (breathPulse - 0.82f))
+            val borderColors = listOf(
+                Color.White.copy(alpha = (0.95f * rimFactor).coerceIn(0f, 1f)),
+                Color(0xFF00F5D4).copy(alpha = (0.95f * rimFactor).coerceIn(0f, 1f)),
+                Color(0xFF00E5FF).copy(alpha = (0.90f * rimFactor).coerceIn(0f, 1f)),
+                Color(0xFFD500F9).copy(alpha = (0.92f * rimFactor).coerceIn(0f, 1f)),
+                Color(0xFF4361EE).copy(alpha = (0.88f * rimFactor).coerceIn(0f, 1f)),
+                Color.White.copy(alpha = (0.90f * rimFactor).coerceIn(0f, 1f))
+            )
+            val haloSw = sw * 2.3f
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = borderColors.map { it.copy(alpha = (it.alpha * 0.32f * breathPulse).coerceIn(0f, 1f)) },
+                    start = Offset(center.x - cosA * reach, center.y - sinA * reach),
+                    end = Offset(center.x + cosA * reach, center.y + sinA * reach)
+                ),
+                topLeft = Offset(haloSw / 2f, haloSw / 2f),
+                size = Size(size.width - haloSw, size.height - haloSw),
+                cornerRadius = CornerRadius(rPx, rPx),
+                style = Stroke(width = haloSw)
+            )
+            drawRoundRect(
+                brush = Brush.linearGradient(
+                    colors = borderColors,
+                    start = Offset(center.x - cosA * reach, center.y - sinA * reach),
+                    end = Offset(center.x + cosA * reach, center.y + sinA * reach)
+                ),
+                topLeft = Offset(sw / 2f, sw / 2f),
+                size = Size(size.width - sw, size.height - sw),
+                cornerRadius = CornerRadius(rPx, rPx),
+                style = Stroke(width = sw)
+            )
         }
         Icon(
             imageVector = Icons.Default.Psychology,
             contentDescription = "AI Mood Orbs",
             tint = Color.White,
             modifier = Modifier
-                .requiredSize(24.dp)
-                .graphicsLayer { alpha = (0.78f + 0.22f * breathAlpha).coerceIn(0f, 1f) }
+                .requiredSize(22.dp)
+                .graphicsLayer {
+                    val iconScale = 0.96f + 0.06f * (breathPulse - 0.82f)
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
         )
     }
 }

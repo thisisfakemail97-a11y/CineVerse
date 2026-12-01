@@ -3,6 +3,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:allowBackup="true"
@@ -13,6 +14,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication">
+
+        <!-- Target MainActivity (no LAUNCHER category here so <activity-alias> exclusively controls the single original app icon) -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -20,10 +23,376 @@
             android:theme="@style/Theme.MyApplication">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-
-                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- 3 PRELOADED Exclusive Original App Launcher Icon Aliases (Only ONE alias in the entire manifest is enabled at any time) -->
+        <activity-alias
+            android:name=".LauncherAliasRibbonC"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasFilmReelC"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_film_c"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_film_c_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasGoldSwirlC"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_gold_c"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_gold_c_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 6 ADDITIONAL PRELOADED PRESET APP ICON ALIASES (Work identically to the 3 original presets) -->
+        <activity-alias
+            android:name=".LauncherAliasPresetPrismC"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_prism_c"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_prism_c_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasPresetLens"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_cinema_lens"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_cinema_lens_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasPresetClapper"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_clapper"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_clapper_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasPresetNeonReel"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_neon_reel"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_neon_reel_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasPresetTicket"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_crimson_ticket"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_crimson_ticket_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasPresetObsidian"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_preset_obsidian_play"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_preset_obsidian_play_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- CUSTOM GALLERY ICON Exclusive Original App Launcher Icon Aliases (with A/B pairs so switching between custom icons always toggles PackageManager state) -->
+        <activity-alias
+            android:name=".LauncherAliasCustomRibbonZoom"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_ribbon_zoom"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_ribbon_zoom_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomRibbonB"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomRibbonRot"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_ribbon_rot"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_ribbon_rot_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomFilmZoom"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_film_zoom"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_film_zoom_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomFilmB"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_film_c"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_film_c_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomGoldZoom"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_gold_zoom"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_gold_zoom_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomGoldB"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_gold_c"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_gold_c_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomCrimson"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_crimson"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_crimson_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomCyan"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_cyan"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_cyan_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomEmerald"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_emerald"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_emerald_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomRose"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_rose"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_rose_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomSunset"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_sunset"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_sunset_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomSilver"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_silver"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_silver_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasCustomCamera"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_custom_camera"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_custom_camera_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasClassicReel"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_classic_reel"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_classic_reel_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasGoldMedallion"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_gold_medallion"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_gold_medallion_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".LauncherAliasNeonReel"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_neon_reel"
+            android:label="@string/app_name"
+            android:roundIcon="@mipmap/ic_launcher_neon_reel_round"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
     </application>
 
 </manifest>

@@ -1,6 +1,10 @@
 package com.example.ui.library
 
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,7 +18,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,9 +35,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -47,10 +56,12 @@ import com.example.ui.components.GlassIconButton
 import com.example.ui.components.GlassPillButton
 import com.example.ui.components.MoviePosterImage
 import com.example.ui.components.RewatchSymbolCounterButton
+import com.example.ui.components.holdToReorderItem
 import com.example.ui.theme.DeepBlack
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FrostWhite
 import com.example.ui.theme.IcyBlue
+import com.example.ui.theme.LocalHapticsEnabled
 import com.example.ui.theme.MidnightNavy
 import com.example.ui.theme.SteelBlue
 import kotlinx.coroutines.launch
@@ -62,9 +73,67 @@ import kotlin.math.roundToInt
 enum class LibraryViewMode(val label: String, val icon: ImageVector) {
     DETAIL("Detail View", Icons.Default.ViewAgenda),
     LIST("List View", Icons.AutoMirrored.Filled.ViewList),
+    COMPACT("Compact View", Icons.Default.Reorder),
     LARGE_ICONS("Large Icons", Icons.Default.GridView),
     MEDIUM_ICONS("Medium Icons", Icons.Default.ViewModule),
-    SMALL_ICONS("Small Icons", Icons.Default.Apps)
+    SMALL_ICONS("Small Icons", Icons.Default.Apps);
+
+    companion object {
+        fun fromName(name: String?, default: LibraryViewMode = DETAIL): LibraryViewMode {
+            if (name.isNullOrBlank()) return default
+            return entries.find { it.name.equals(name, ignoreCase = true) } ?: default
+        }
+    }
+}
+
+/**
+ * Smooth 'scale-in' and 'fade' entrance animation for movie tiles when the user swipes
+ * between Home and Library pages or switches view modes, matching the fluid aesthetic
+ * of the app's breathing soft-light background.
+ */
+@Composable
+fun Modifier.fluidMovieTileEntrance(
+    itemKey: Any,
+    staggerIndex: Int = 0
+): Modifier {
+    var entered by remember(itemKey) { mutableStateOf(false) }
+    LaunchedEffect(itemKey) {
+        entered = true
+    }
+    val delayMs = (staggerIndex.coerceIn(0, 8)) * 22
+    val animatedScale by animateFloatAsState(
+        targetValue = if (entered) 1f else 0.90f,
+        animationSpec = tween(
+            durationMillis = 360,
+            delayMillis = delayMs,
+            easing = FastOutSlowInEasing
+        ),
+        label = "movie_tile_scale_in"
+    )
+    val animatedAlpha by animateFloatAsState(
+        targetValue = if (entered) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = 320,
+            delayMillis = delayMs,
+            easing = FastOutSlowInEasing
+        ),
+        label = "movie_tile_fade_in"
+    )
+    val animatedTranslationY by animateFloatAsState(
+        targetValue = if (entered) 0f else 18f,
+        animationSpec = tween(
+            durationMillis = 360,
+            delayMillis = delayMs,
+            easing = FastOutSlowInEasing
+        ),
+        label = "movie_tile_float_in"
+    )
+    return this.graphicsLayer {
+        scaleX = animatedScale
+        scaleY = animatedScale
+        alpha = animatedAlpha
+        translationY = animatedTranslationY
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -76,38 +145,85 @@ fun LibraryScreen(
     onUpdateStatus: (String, String) -> Unit = { _, _ -> },
     onRemoveMovie: (String) -> Unit = {},
     onLogRewatch: (MovieItem, Int, String, String) -> Unit = { _, _, _, _ -> },
-    onUpdateRating: (String, Int) -> Unit = { _, _ -> }
+    onUpdateRating: (String, Int) -> Unit = { _, _ -> },
+    isLockedFolderUnlocked: Boolean = false,
+    openLockedFolderSignal: Int = 0,
+    onRequestUnlockLockedFolder: () -> Unit = {},
+    onLockNow: () -> Unit = {},
+    onRequestChangePin: () -> Unit = {},
+    onToggleLockMovie: ((MovieItem) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val repository = remember { CineverseRepository(context) }
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val repository = remember(context) { CineverseRepository.getInstance(context) }
+    val prefs = remember(context) { context.getSharedPreferences("cineverse_vault", Context.MODE_PRIVATE) }
     val coroutineScope = rememberCoroutineScope()
     var isRefreshing by remember { mutableStateOf(false) }
 
-    var filterCriteria by remember { mutableStateOf(MovieFilterCriteria(libraryStatus = "Watchlist")) }
+    var filterCriteria by remember { mutableStateOf(MovieFilterCriteria(libraryStatus = "Watchlist", sortBy = "Custom Order")) }
     var searchQuery by remember { mutableStateOf("") }
+    var showSearchBubble by remember { mutableStateOf(false) }
     var showAdvancedFilterPanel by remember { mutableStateOf(false) }
+    var biometricEnabled by remember { mutableStateOf(com.example.ui.components.LockedFolderAuthManager.isBiometricEnabled(context)) }
+    val biometricsSupported = remember { com.example.ui.components.LockedFolderAuthManager.canUseBiometrics(context) }
 
-    // Windows-Style Multiple View Modes
-    var currentViewMode by remember { mutableStateOf(LibraryViewMode.DETAIL) }
+    LaunchedEffect(openLockedFolderSignal, isLockedFolderUnlocked) {
+        if (openLockedFolderSignal > 0 && isLockedFolderUnlocked) {
+            filterCriteria = filterCriteria.copy(libraryStatus = "Locked")
+        }
+    }
+    LaunchedEffect(isLockedFolderUnlocked) {
+        if (!isLockedFolderUnlocked && filterCriteria.libraryStatus.equals("Locked", ignoreCase = true)) {
+            filterCriteria = filterCriteria.copy(libraryStatus = "Watchlist")
+        }
+    }
+
+    // Persistent Windows-Style 6 View Modes (Detail, List, Compact, Large/Medium/Small Icons)
+    var currentViewMode by remember {
+        mutableStateOf(
+            LibraryViewMode.fromName(
+                prefs.getString("library_view_mode", LibraryViewMode.DETAIL.name),
+                LibraryViewMode.DETAIL
+            )
+        )
+    }
     var showViewModeBar by remember { mutableStateOf(false) }
 
-    // Single & Multi-Select Deletion with Confirmation
+    // Single & Multi-Select Deletion + Multi-Item Hold-to-Drag State
     var selectedForDeletionIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var activeDraggingAnchorId by remember { mutableStateOf<String?>(null) }
     var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
     var movieToRemove by remember { mutableStateOf<MovieItem?>(null) }
     var rewatchTargetMovie by remember { mutableStateOf<MovieItem?>(null) }
 
-    val filteredMovies = remember(filterCriteria, searchQuery, userLibrary) {
-        repository.filterAndSortMovies(
-            movies = userLibrary,
-            criteria = filterCriteria,
-            searchQuery = searchQuery
-        )
+    val filteredMovies = remember(filterCriteria, searchQuery, userLibrary, isLockedFolderUnlocked) {
+        if (filterCriteria.libraryStatus.equals("Locked", ignoreCase = true)) {
+            if (!isLockedFolderUnlocked) {
+                emptyList()
+            } else {
+                repository.filterAndSortMovies(
+                    movies = userLibrary.filter { it.isLocked },
+                    criteria = filterCriteria.copy(libraryStatus = "All"),
+                    searchQuery = searchQuery
+                )
+            }
+        } else {
+            repository.filterAndSortMovies(
+                movies = userLibrary,
+                criteria = filterCriteria,
+                searchQuery = searchQuery
+            )
+        }
     }
 
     val watchlistCount = remember(userLibrary) { userLibrary.count { it.userStatus.equals("Watchlist", true) || it.userStatus.isBlank() } }
     val watchedCount = remember(userLibrary) { userLibrary.count { it.userStatus.equals("Watched", true) } }
+    val rewatchedCount = remember(userLibrary) { userLibrary.count { it.userStatus.equals("Watched", true) && it.rewatchCount >= 2 } }
     val droppedCount = remember(userLibrary) { userLibrary.count { it.userStatus.equals("Dropped", true) } }
+    val lockedCount = remember(userLibrary, isLockedFolderUnlocked) {
+        if (isLockedFolderUnlocked) userLibrary.count { it.isLocked } else 0
+    }
 
     Column(
         modifier = Modifier
@@ -117,7 +233,7 @@ fun LibraryScreen(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Title Header + Windows View Mode Button Beside Filter Toggle
+        // Title Header + Pop-up Search Button + View Mode Button + Filter Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -130,13 +246,13 @@ fun LibraryScreen(
             ) {
                 Text(
                     text = "Your Library",
-                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 28.sp),
+                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 26.sp),
                     color = FrostWhite,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${filteredMovies.size} of ${userLibrary.size} titles matching criteria • ${currentViewMode.label}",
+                    text = "${filteredMovies.size} of ${userLibrary.size} titles • ${currentViewMode.label}",
                     style = MaterialTheme.typography.bodySmall,
                     color = SteelBlue,
                     maxLines = 1,
@@ -149,6 +265,32 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Subtle Lock Icon for Locked Folder (no badge count while locked)
+                GlassIconButton(
+                    icon = if (isLockedFolderUnlocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                    contentDescription = if (isLockedFolderUnlocked) "Lock Locked Folder" else "Open Locked Folder",
+                    size = 44.dp,
+                    tint = if (isLockedFolderUnlocked) ElectricCyan else SteelBlue.copy(alpha = 0.72f),
+                    onClick = {
+                        if (isLockedFolderUnlocked) {
+                            onLockNow()
+                        } else {
+                            onRequestUnlockLockedFolder()
+                        }
+                    },
+                    modifier = Modifier.testTag("watchlist_locked_folder_btn")
+                )
+
+                // Pop-up Search Bubble Trigger Button right beside View Mode button
+                GlassIconButton(
+                    icon = Icons.Default.Search,
+                    contentDescription = "Search Library",
+                    size = 44.dp,
+                    tint = if (showSearchBubble || searchQuery.isNotBlank()) ElectricCyan else FrostWhite,
+                    onClick = { showSearchBubble = !showSearchBubble },
+                    modifier = Modifier.testTag("toggle_library_search_bubble_btn")
+                )
+
                 // View Mode Button right beside Filter button
                 GlassIconButton(
                     icon = currentViewMode.icon,
@@ -170,7 +312,81 @@ fun LibraryScreen(
             }
         }
 
-        // Windows-Style View Mode Switcher Bar
+        // Pop-up Search Bubble (Only appears when Search button is clicked or query is active)
+        val libOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
+        AnimatedVisibility(
+            visible = showSearchBubble || searchQuery.isNotBlank(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .testTag("library_search_popup_bubble"),
+                cornerRadius = 22.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search Library",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search titles, directors, cast or year...", color = SteelBlue, fontSize = 13.sp) },
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = {
+                                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            searchQuery = ""
+                                        },
+                                        modifier = Modifier.testTag("clear_library_search_bubble_btn")
+                                    ) {
+                                        Icon(Icons.Default.Clear, contentDescription = "Clear Search", tint = IcyBlue)
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        searchQuery = ""
+                                        showSearchBubble = false
+                                    },
+                                    modifier = Modifier.testTag("close_library_search_bubble_btn")
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Close Search Bubble", tint = SteelBlue)
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("library_filter_text_input"),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MidnightNavy.copy(alpha = (0.65f * libOpacity).coerceIn(0f, 1f)),
+                            unfocusedContainerColor = Color.Transparent,
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedTextColor = FrostWhite,
+                            unfocusedTextColor = FrostWhite
+                        ),
+                        singleLine = true
+                    )
+                }
+            }
+        }
+
+        // Windows-Style 6 View Mode Switcher Bar (Persisted in SharedPreferences)
         AnimatedVisibility(
             visible = showViewModeBar,
             enter = expandVertically() + fadeIn(),
@@ -191,7 +407,10 @@ fun LibraryScreen(
                         icon = mode.icon,
                         compact = true,
                         isActive = currentViewMode == mode,
-                        onClick = { currentViewMode = mode },
+                        onClick = {
+                            currentViewMode = mode
+                            prefs.edit().putString("library_view_mode", mode.name).apply()
+                        },
                         modifier = Modifier.testTag("library_view_mode_${mode.name.lowercase()}")
                     )
                 }
@@ -226,13 +445,17 @@ fun LibraryScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(
                             onClick = {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 selectedForDeletionIds = filteredMovies.map { it.id }.toSet()
                             }
                         ) {
                             Text("Select All", color = IcyBlue, fontSize = 12.sp)
                         }
                         TextButton(
-                            onClick = { selectedForDeletionIds = emptySet() }
+                            onClick = {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                selectedForDeletionIds = emptySet()
+                            }
                         ) {
                             Text("Clear", color = SteelBlue, fontSize = 12.sp)
                         }
@@ -249,70 +472,134 @@ fun LibraryScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // In-Library Filter Input
-        val libOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("Filter titles, directors, cast or year...", color = SteelBlue) },
-            leadingIcon = {
-                Icon(Icons.Default.FilterList, contentDescription = "Filter", tint = ElectricCyan)
-            },
-            trailingIcon = {
-                if (searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear", tint = SteelBlue)
-                    }
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("library_filter_text_input"),
-            shape = RoundedCornerShape(22.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = MidnightNavy.copy(alpha = (0.75f * libOpacity).coerceIn(0f, 1f)),
-                unfocusedContainerColor = MidnightNavy.copy(alpha = (0.55f * libOpacity).coerceIn(0f, 1f)),
-                focusedBorderColor = ElectricCyan,
-                unfocusedBorderColor = SteelBlue.copy(alpha = 0.4f),
-                focusedTextColor = FrostWhite,
-                unfocusedTextColor = FrostWhite
-            ),
-            singleLine = true
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Status Tabs: Watchlist, Watched, Dropped, All
+        // Status Filter Row: All, Watchlist, Watched, Rewatched, Dropped (+ Locked Folder when unlocked)
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            val statusItems = listOf(
-                Triple("Watchlist", Icons.Default.Bookmark, watchlistCount),
-                Triple("Watched", Icons.Default.CheckCircle, watchedCount),
-                Triple("Dropped", Icons.Default.DeleteOutline, droppedCount),
-                Triple("All", Icons.Default.VideoLibrary, userLibrary.size)
-            )
+            val statusItems = buildList {
+                add(Triple("All", Icons.Default.VideoLibrary, userLibrary.size))
+                add(Triple("Watchlist", Icons.Default.Bookmark, watchlistCount))
+                add(Triple("Watched", Icons.Default.CheckCircle, watchedCount))
+                add(Triple("Rewatched", Icons.Default.Replay, rewatchedCount))
+                add(Triple("Dropped", Icons.Default.DeleteOutline, droppedCount))
+                if (isLockedFolderUnlocked) {
+                    add(Triple("Locked", Icons.Default.LockOpen, lockedCount))
+                }
+            }
 
             statusItems.forEach { (status, icon, count) ->
                 val isSelected = filterCriteria.libraryStatus.equals(status, ignoreCase = true)
                 GlassPillButton(
-                    text = "$status ($count)",
+                    text = "$count",
                     icon = icon,
+                    compact = true,
                     isActive = isSelected,
                     onClick = {
                         filterCriteria = filterCriteria.copy(libraryStatus = status)
                     },
-                    modifier = Modifier.testTag("library_status_tab_${status.lowercase()}")
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("library_status_tab_${status.lowercase()}")
                 )
             }
         }
 
-        // COMPREHENSIVE 9-DIMENSION MOVIE FILTERS & SORT PANEL
+        // Unlocked Locked Folder Controls Strip (Lock Now, Change PIN, Face/Fingerprint toggle)
+        AnimatedVisibility(
+            visible = isLockedFolderUnlocked && filterCriteria.libraryStatus.equals("Locked", ignoreCase = true),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            GlassCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .testTag("locked_folder_banner"),
+                cornerRadius = 18.dp
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LockOpen,
+                                contentDescription = "Locked Folder Unlocked",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "Locked Folder ($lockedCount)",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = FrostWhite
+                                )
+                                Text(
+                                    text = "Hidden on Home • Auto-locks in background",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SteelBlue
+                                )
+                            }
+                        }
+                        GlassPillButton(
+                            text = "Lock Now",
+                            icon = Icons.Default.Lock,
+                            compact = true,
+                            isActive = true,
+                            onClick = onLockNow,
+                            modifier = Modifier.testTag("locked_folder_lock_now_btn")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GlassPillButton(
+                            text = "Change PIN",
+                            icon = Icons.Default.Pin,
+                            compact = true,
+                            isActive = false,
+                            onClick = onRequestChangePin,
+                            modifier = Modifier.testTag("locked_folder_change_pin_btn")
+                        )
+                        if (biometricsSupported) {
+                            GlassPillButton(
+                                text = if (biometricEnabled) "Face / Fingerprint: ON" else "Face / Fingerprint: OFF",
+                                icon = Icons.Default.Fingerprint,
+                                compact = true,
+                                isActive = biometricEnabled,
+                                onClick = {
+                                    val next = !biometricEnabled
+                                    biometricEnabled = next
+                                    com.example.ui.components.LockedFolderAuthManager.setBiometricEnabled(context, next)
+                                },
+                                modifier = Modifier.testTag("locked_folder_biometric_toggle_btn")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // VERTICALLY SCROLLABLE MULTI-DIMENSION MOVIE FILTERS & SORT PANEL
         AnimatedVisibility(
             visible = showAdvancedFilterPanel,
             enter = expandVertically() + fadeIn(),
@@ -325,11 +612,12 @@ fun LibraryScreen(
                 onClearFilters = {
                     filterCriteria = MovieFilterCriteria(libraryStatus = filterCriteria.libraryStatus)
                     searchQuery = ""
-                }
+                },
+                onClosePanel = { showAdvancedFilterPanel = false }
             )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         PullToRefreshBox(
             isRefreshing = isRefreshing,
@@ -404,16 +692,48 @@ fun LibraryScreen(
                     }
                 }
             } else {
+                val visibleMovieIds = remember(filteredMovies) { filteredMovies.map { it.id } }
+
+                fun handleGatherMultiSelected(anchorMovie: MovieItem) {
+                    if (selectedForDeletionIds.isNotEmpty()) {
+                        val nextSelected = selectedForDeletionIds + anchorMovie.id
+                        selectedForDeletionIds = nextSelected
+                        if (filterCriteria.sortBy != "Custom Order") {
+                            filterCriteria = filterCriteria.copy(sortBy = "Custom Order")
+                        }
+                        repository.gatherSelectedLibraryItemsToAnchor(anchorMovie.id, nextSelected)
+                    }
+                }
+
+                fun handleReorderMovie(anchorMovie: MovieItem, stepDelta: Int) {
+                    if (filterCriteria.sortBy != "Custom Order") {
+                        filterCriteria = filterCriteria.copy(sortBy = "Custom Order")
+                    }
+                    repository.moveLibraryItemsByStep(
+                        anchorMovieId = anchorMovie.id,
+                        selectedMovieIds = selectedForDeletionIds,
+                        stepDelta = stepDelta,
+                        visibleMovieIds = visibleMovieIds
+                    )
+                }
+
                 when (currentViewMode) {
                     LibraryViewMode.DETAIL, LibraryViewMode.LIST -> {
                         val isCompactList = currentViewMode == LibraryViewMode.LIST
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 110.dp),
-                            verticalArrangement = Arrangement.spacedBy(if (isCompactList) 8.dp else 14.dp)
+                            verticalArrangement = Arrangement.spacedBy(if (isCompactList) 8.dp else 12.dp)
                         ) {
-                            items(filteredMovies, key = { it.id }) { movie ->
+                            itemsIndexed(
+                                items = filteredMovies,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> currentViewMode.name }
+                            ) { index, movie ->
                                 val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
                                 LibraryItemCard(
                                     movie = movie,
                                     isCompactList = isCompactList,
@@ -430,14 +750,76 @@ fun LibraryScreen(
                                     onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
                                     onMoveDropped = { onUpdateStatus(movie.id, "Dropped") },
                                     onRewatch = { rewatchTargetMovie = movie },
+                                    onAdjustRewatchCount = { delta ->
+                                        repository.adjustRewatchCount(movie.id, delta)
+                                    },
                                     onSliderRatingChange = { newRating ->
                                         onUpdateRating(movie.id, newRating)
                                     },
-                                    onRemove = { movieToRemove = movie }
+                                    onRemove = { movieToRemove = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherMultiSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderMovie(movie, stepDelta) },
+                                    staggerIndex = index
                                 )
                             }
                         }
                     }
+
+                    LibraryViewMode.COMPACT -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("library_compact_list"),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            itemsIndexed(
+                                items = filteredMovies,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> "COMPACT_ROW" }
+                            ) { index, movie ->
+                                val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
+                                LibraryCompactRowCard(
+                                    movie = movie,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForDeletionIds = if (isChecked) {
+                                            selectedForDeletionIds - movie.id
+                                        } else {
+                                            selectedForDeletionIds + movie.id
+                                        }
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = { onUpdateStatus(movie.id, "Watched") },
+                                    onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
+                                    onRewatch = { rewatchTargetMovie = movie },
+                                    onAdjustRewatchCount = { delta ->
+                                        repository.adjustRewatchCount(movie.id, delta)
+                                    },
+                                    onRemove = { movieToRemove = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherMultiSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderMovie(movie, stepDelta) },
+                                    staggerIndex = index
+                                )
+                            }
+                        }
+                    }
+
                     LibraryViewMode.LARGE_ICONS, LibraryViewMode.MEDIUM_ICONS, LibraryViewMode.SMALL_ICONS -> {
                         val columns = when (currentViewMode) {
                             LibraryViewMode.LARGE_ICONS -> 2
@@ -454,8 +836,15 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(filteredMovies, key = { it.id }) { movie ->
+                            itemsIndexed(
+                                items = filteredMovies,
+                                key = { _, it -> it.id },
+                                contentType = { _, _ -> "ICON_GRID_$columns" }
+                            ) { index, movie ->
                                 val isChecked = movie.id in selectedForDeletionIds
+                                val effectiveSelectedCount = if (selectedForDeletionIds.isNotEmpty()) {
+                                    (selectedForDeletionIds + movie.id).size
+                                } else 1
                                 LibraryIconGridCard(
                                     movie = movie,
                                     columns = columns,
@@ -470,7 +859,16 @@ fun LibraryScreen(
                                     onClick = { onMovieClick(movie) },
                                     onMoveWatched = { onUpdateStatus(movie.id, "Watched") },
                                     onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
-                                    onRemove = { movieToRemove = movie }
+                                    onRemove = { movieToRemove = movie },
+                                    onToggleLock = onToggleLockMovie?.let { cb -> { cb(movie) } },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherMultiSelected(movie) },
+                                    onReorderByStep = { stepDelta -> handleReorderMovie(movie, stepDelta) },
+                                    staggerIndex = index
                                 )
                             }
                         }
@@ -631,7 +1029,310 @@ fun LibraryScreen(
 }
 
 /**
+ * Compact View (Smaller than List View — No Poster):
+ * Shows the clearly visible, multi-line wrapped movie name + compact year/type details on the left,
+ * and Checkbox, Delete (Dustbin), Save/Saved, Watch/Watched, and Rewatch (Watch Again) on the right.
+ * Each movie sits inside a distinct glass row so titles never blend together or get cut off.
+ */
+@Composable
+fun LibraryCompactRowCard(
+    movie: MovieItem,
+    isSelectedForDeletion: Boolean,
+    onToggleSelectForDeletion: () -> Unit,
+    onClick: () -> Unit,
+    onMoveWatched: () -> Unit,
+    onMoveWatchlist: () -> Unit,
+    onRewatch: () -> Unit,
+    onAdjustRewatchCount: ((Int) -> Unit)? = null,
+    onRemove: () -> Unit,
+    onToggleLock: (() -> Unit)? = null,
+    selectedCount: Int = 1,
+    isPartOfActiveMultiDrag: Boolean = false,
+    onPickedUpChanged: ((Boolean) -> Unit)? = null,
+    onGatherMultiSelected: (() -> Unit)? = null,
+    onReorderByStep: ((Int) -> Unit)? = null,
+    cardTagPrefix: String = "library_item_card_",
+    staggerIndex: Int = 0
+) {
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
+    val isWatched = movie.userStatus.equals("Watched", ignoreCase = true)
+    val isInWatchlist = movie.userStatus.equals("Watchlist", ignoreCase = true) || movie.userStatus.isBlank()
+    val btnOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
+    val btnRim = (0.25f + 0.75f * btnOpacity).coerceIn(0f, 1f)
+
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fluidMovieTileEntrance(itemKey = "$cardTagPrefix${movie.id}", staggerIndex = staggerIndex)
+            .holdToReorderItem(
+                itemKey = movie.id,
+                enabled = onReorderByStep != null,
+                isGrid = false,
+                stepThresholdDp = 48.dp,
+                selectedCount = selectedCount,
+                isPartOfActiveMultiDrag = isPartOfActiveMultiDrag,
+                onGatherMultiSelected = onGatherMultiSelected,
+                onPickedUpChanged = onPickedUpChanged,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
+            .testTag("$cardTagPrefix${movie.id}"),
+        cornerRadius = 14.dp,
+        borderWidth = 1.1.dp,
+        onClick = {
+            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Left: Checkbox + Clearly visible wrapped Movie Name + Year/Runtime
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF142438).copy(alpha = (0.85f * btnOpacity).coerceIn(0f, 1f)))
+                        .clickable {
+                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleSelectForDeletion()
+                        }
+                        .testTag("lib_select_checkbox_${movie.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isSelectedForDeletion) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                        contentDescription = "Select ${movie.title}",
+                        tint = if (isSelectedForDeletion) ElectricCyan else SteelBlue,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = movie.title,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 13.5.sp,
+                            lineHeight = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = FrostWhite,
+                        maxLines = 3,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = buildString {
+                            append("${movie.releaseYear}")
+                            if (movie.runtime.isNotBlank()) append(" • ${movie.runtime}")
+                            if (isWatched && movie.userRating > 0) append(" • ★ ${movie.userRating}/10")
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                        color = SteelBlue,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // Right: Compact Action Controls (Saved, Watched, Watch Again / Rewatch, Delete Dustbin)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                // 1. Saved / Watchlist toggle
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (isInWatchlist) ElectricCyan.copy(alpha = (0.30f * btnOpacity).coerceIn(0f, 1f))
+                            else Color(0xFF15253A).copy(alpha = (0.90f * btnOpacity).coerceIn(0f, 1f))
+                        )
+                        .border(
+                            1.dp,
+                            if (isInWatchlist) ElectricCyan.copy(alpha = btnRim) else IcyBlue.copy(alpha = 0.30f * btnRim),
+                            RoundedCornerShape(9.dp)
+                        )
+                        .clickable {
+                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onMoveWatchlist()
+                        }
+                        .testTag("lib_watchlist_btn_${movie.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isInWatchlist) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        contentDescription = "Save to Watchlist",
+                        tint = if (isInWatchlist) ElectricCyan else FrostWhite,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                // 2. Watch / Watched toggle
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (isWatched) Color(0xFF00F5D4).copy(alpha = (0.30f * btnOpacity).coerceIn(0f, 1f))
+                            else Color(0xFF15253A).copy(alpha = (0.90f * btnOpacity).coerceIn(0f, 1f))
+                        )
+                        .border(
+                            1.dp,
+                            if (isWatched) Color(0xFF00F5D4).copy(alpha = btnRim) else IcyBlue.copy(alpha = 0.30f * btnRim),
+                            RoundedCornerShape(9.dp)
+                        )
+                        .clickable {
+                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onMoveWatched()
+                        }
+                        .testTag("lib_watched_btn_${movie.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isWatched) Icons.Default.CheckCircle else Icons.Outlined.CheckCircle,
+                        contentDescription = "Mark Watched",
+                        tint = if (isWatched) Color(0xFF00F5D4) else FrostWhite,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                // 3. Watch Again / Rewatch counter + Direct Minus/Plus buttons when Rewatched
+                if (isWatched && movie.rewatchCount >= 2 && onAdjustRewatchCount != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF15253A).copy(alpha = (0.92f * btnOpacity).coerceIn(0f, 1f)))
+                            .border(1.dp, ElectricCyan.copy(alpha = 0.55f * btnRim), RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onAdjustRewatchCount(-1)
+                            }
+                            .testTag("lib_rewatch_minus_btn_${movie.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Remove,
+                            contentDescription = "Decrease Rewatch Count",
+                            tint = FrostWhite,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                RewatchSymbolCounterButton(
+                    rewatchCount = if (isWatched) movie.rewatchCount.coerceAtLeast(1) else 0,
+                    size = 32.dp,
+                    accentColor = ElectricCyan,
+                    testTagName = "lib_rewatch_btn_${movie.id}",
+                    isWatched = isWatched,
+                    onClick = {
+                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (!isWatched) {
+                            onMoveWatched()
+                        } else {
+                            onRewatch()
+                        }
+                    }
+                )
+
+                if (isWatched && movie.rewatchCount >= 2 && onAdjustRewatchCount != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(ElectricCyan.copy(alpha = (0.28f * btnOpacity).coerceIn(0f, 1f)))
+                            .border(1.dp, ElectricCyan.copy(alpha = 0.75f * btnRim), RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onAdjustRewatchCount(1)
+                            }
+                            .testTag("lib_rewatch_plus_btn_${movie.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "Increase Rewatch Count",
+                            tint = ElectricCyan,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+
+                // 4. Optional Lock / Unlock quick toggle for Locked Folder
+                if (onToggleLock != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(
+                                if (movie.isLocked) ElectricCyan.copy(alpha = (0.28f * btnOpacity).coerceIn(0f, 1f))
+                                else Color(0xFF15253A).copy(alpha = (0.90f * btnOpacity).coerceIn(0f, 1f))
+                            )
+                            .border(
+                                1.dp,
+                                if (movie.isLocked) ElectricCyan.copy(alpha = btnRim) else IcyBlue.copy(alpha = 0.30f * btnRim),
+                                RoundedCornerShape(9.dp)
+                            )
+                            .clickable {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleLock()
+                            }
+                            .testTag("lib_lock_btn_${movie.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (movie.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                            contentDescription = if (movie.isLocked) "Remove ${movie.title} from Locked Folder" else "Move ${movie.title} to Locked Folder",
+                            tint = if (movie.isLocked) ElectricCyan else SteelBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
+
+                // 5. Small Dustbin Delete button
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0xFF2A1622).copy(alpha = (0.85f * btnOpacity).coerceIn(0f, 1f)))
+                        .border(1.dp, Color(0xFFFF6B6B).copy(alpha = 0.45f * btnRim), RoundedCornerShape(9.dp))
+                        .clickable {
+                            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onRemove()
+                        }
+                        .testTag("lib_dustbin_btn_${movie.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteOutline,
+                        contentDescription = "Delete ${movie.title}",
+                        tint = Color(0xFFFF6B6B),
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Windows-Style Icon Grid Card (Large Icons = 2 cols, Medium Icons = 3 cols, Small Icons = 4 cols)
+ * Wraps movie titles across multiple lines so movie names are never cut off to a few letters.
  */
 @Composable
 fun LibraryIconGridCard(
@@ -642,15 +1343,30 @@ fun LibraryIconGridCard(
     onClick: () -> Unit,
     onMoveWatched: () -> Unit,
     onMoveWatchlist: () -> Unit,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onToggleLock: (() -> Unit)? = null,
+    selectedCount: Int = 1,
+    isPartOfActiveMultiDrag: Boolean = false,
+    onPickedUpChanged: ((Boolean) -> Unit)? = null,
+    onGatherMultiSelected: (() -> Unit)? = null,
+    onReorderByStep: ((Int) -> Unit)? = null,
+    cardTagPrefix: String = "library_item_card_",
+    staggerIndex: Int = 0
 ) {
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     val isWatched = movie.userStatus.equals("Watched", ignoreCase = true)
     val isInWatchlist = movie.userStatus.equals("Watchlist", ignoreCase = true) || movie.userStatus.isBlank()
     val btnOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
     val titleFontSize = when (columns) {
-        2 -> 13.5.sp
+        2 -> 13.sp
         3 -> 11.5.sp
-        else -> 10.sp
+        else -> 10.5.sp
+    }
+    val titleLineHeight = when (columns) {
+        2 -> 16.sp
+        3 -> 14.5.sp
+        else -> 13.sp
     }
     val actionHeight = when (columns) {
         2 -> 36.dp
@@ -661,9 +1377,23 @@ fun LibraryIconGridCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("library_item_card_${movie.id}"),
+            .fluidMovieTileEntrance(itemKey = "$cardTagPrefix${movie.id}_$columns", staggerIndex = staggerIndex)
+            .holdToReorderItem(
+                itemKey = movie.id,
+                enabled = onReorderByStep != null,
+                isGrid = true,
+                selectedCount = selectedCount,
+                isPartOfActiveMultiDrag = isPartOfActiveMultiDrag,
+                onGatherMultiSelected = onGatherMultiSelected,
+                onPickedUpChanged = onPickedUpChanged,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
+            .testTag("$cardTagPrefix${movie.id}"),
         cornerRadius = if (columns >= 4) 12.dp else 16.dp,
-        onClick = onClick
+        onClick = {
+            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        }
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Box(
@@ -691,10 +1421,13 @@ fun LibraryIconGridCard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(DeepBlack.copy(alpha = 0.65f))
-                            .clickable { onToggleSelectForDeletion() }
+                            .size(if (columns >= 4) 22.dp else 26.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(DeepBlack.copy(alpha = 0.68f))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleSelectForDeletion()
+                            }
                             .testTag("lib_select_checkbox_${movie.id}"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -702,25 +1435,52 @@ fun LibraryIconGridCard(
                             imageVector = if (isSelectedForDeletion) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
                             contentDescription = "Select ${movie.title}",
                             tint = if (isSelectedForDeletion) ElectricCyan else FrostWhite,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(if (columns >= 4) 14.dp else 16.dp)
                         )
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(26.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(DeepBlack.copy(alpha = 0.65f))
-                            .clickable { onRemove() }
-                            .testTag("lib_dustbin_btn_${movie.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Delete ${movie.title}",
-                            tint = Color(0xFFFF6B6B),
-                            modifier = Modifier.size(15.dp)
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (onToggleLock != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(if (columns >= 4) 22.dp else 26.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(DeepBlack.copy(alpha = 0.68f))
+                                    .clickable {
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onToggleLock()
+                                    }
+                                    .testTag("lib_lock_btn_${movie.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (movie.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                    contentDescription = if (movie.isLocked) "Remove from Locked Folder" else "Move to Locked Folder",
+                                    tint = if (movie.isLocked) ElectricCyan else FrostWhite,
+                                    modifier = Modifier.size(if (columns >= 4) 13.dp else 14.dp)
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(if (columns >= 4) 22.dp else 26.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(DeepBlack.copy(alpha = 0.68f))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onRemove()
+                                }
+                                .testTag("lib_dustbin_btn_${movie.id}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Delete ${movie.title}",
+                                tint = Color(0xFFFF6B6B),
+                                modifier = Modifier.size(if (columns >= 4) 14.dp else 15.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -734,10 +1494,12 @@ fun LibraryIconGridCard(
                     text = movie.title,
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontSize = titleFontSize,
+                        lineHeight = titleLineHeight,
                         fontWeight = FontWeight.Bold
                     ),
                     color = FrostWhite,
-                    maxLines = 1,
+                    maxLines = if (columns >= 4) 3 else 2,
+                    softWrap = true,
                     overflow = TextOverflow.Ellipsis
                 )
 
@@ -796,25 +1558,32 @@ fun LibraryIconGridCard(
 }
 
 /**
- * MULTI-DIMENSION MOVIE FILTERS & SORT PANEL
+ * VERTICALLY SCROLLABLE MULTI-DIMENSION MOVIE FILTERS & SORT PANEL
+ * Allows scrolling up/down so Runtime, My Rating, and Sort By never get hidden below the bottom dock.
  */
 @Composable
 fun MovieFiltersPanel(
     criteria: MovieFilterCriteria,
     resultCount: Int,
     onCriteriaChange: (MovieFilterCriteria) -> Unit,
-    onClearFilters: () -> Unit
+    onClearFilters: () -> Unit,
+    onClosePanel: () -> Unit = {}
 ) {
+    val filterScrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 12.dp)
+            .padding(top = 10.dp)
             .testTag("movie_filters_panel"),
         cornerRadius = 22.dp
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(filterScrollState)
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -828,12 +1597,27 @@ fun MovieFiltersPanel(
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = ElectricCyan
                 )
-                TextButton(
-                    onClick = onClearFilters,
-                    contentPadding = PaddingValues(0.dp),
-                    modifier = Modifier.testTag("clear_all_filters_btn")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Clear Filters", color = IcyBlue, style = MaterialTheme.typography.labelSmall)
+                    TextButton(
+                        onClick = onClearFilters,
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.testTag("clear_all_filters_btn")
+                    ) {
+                        Text("Clear Filters", color = IcyBlue, style = MaterialTheme.typography.labelSmall)
+                    }
+                    IconButton(
+                        onClick = onClosePanel,
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ExpandLess,
+                            contentDescription = "Collapse Filters",
+                            tint = ElectricCyan
+                        )
+                    }
                 }
             }
 
@@ -938,13 +1722,40 @@ fun MovieFiltersPanel(
             val sortDisplay = if (criteria.sortBy == "Personal Rating") "My Rating" else criteria.sortBy
             FilterChipRow(
                 label = "Sort By",
-                options = listOf("Title", "Year", "My Rating", "Runtime"),
+                options = listOf("Custom Order", "Title", "Year", "My Rating", "Runtime"),
                 selected = sortDisplay,
                 onSelect = { sel ->
                     val mappedSort = if (sel == "My Rating") "Personal Rating" else sel
                     onCriteriaChange(criteria.copy(sortBy = mappedSort))
                 }
             )
+
+            // Bottom Scroll Up & Done Bar so bottom filter options are always comfortably above buttons
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    onClick = {
+                        coroutineScope.launch { filterScrollState.animateScrollTo(0) }
+                    }
+                ) {
+                    Icon(Icons.Default.ArrowUpward, contentDescription = "Scroll to Top", tint = IcyBlue, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Scroll to Top", color = IcyBlue, style = MaterialTheme.typography.labelSmall)
+                }
+
+                GlassPillButton(
+                    text = "Done",
+                    icon = Icons.Default.Check,
+                    compact = true,
+                    isActive = true,
+                    onClick = onClosePanel
+                )
+            }
         }
     }
 }
@@ -956,6 +1767,7 @@ private fun FilterChipRow(
     selected: String,
     onSelect: (String) -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
     val chipOpacity = (1f - com.example.ui.theme.LocalGlassTransparency.current).coerceIn(0f, 1f)
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
@@ -985,7 +1797,10 @@ private fun FilterChipRow(
                             if (isSelected) ElectricCyan else IcyBlue.copy(alpha = 0.28f),
                             RoundedCornerShape(12.dp)
                         )
-                        .clickable { onSelect(opt) }
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelect(opt)
+                        }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -1002,7 +1817,8 @@ private fun FilterChipRow(
 }
 
 /**
- * Library Movie Card supporting Detail View & Compact List View, plus:
+ * Library Movie Card supporting Detail View & List View, with:
+ * - Full multi-line wrapped Movie Title (never truncated to a single clipped line).
  * - Small Dustbin Icon & Selection Checkbox for fast single or multi-select removal with confirmation.
  * - Three buttons directly below the movie name: Watchlist, Watched, and Rewatch.
  * - Inline 1-to-10 Rating Slider that ONLY appears when Watched is clicked (`isWatched == true`).
@@ -1018,9 +1834,20 @@ fun LibraryItemCard(
     onMoveWatchlist: () -> Unit,
     onMoveDropped: () -> Unit,
     onRewatch: () -> Unit,
+    onAdjustRewatchCount: ((Int) -> Unit)? = null,
     onSliderRatingChange: (Int) -> Unit = {},
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onToggleLock: (() -> Unit)? = null,
+    selectedCount: Int = 1,
+    isPartOfActiveMultiDrag: Boolean = false,
+    onPickedUpChanged: ((Boolean) -> Unit)? = null,
+    onGatherMultiSelected: (() -> Unit)? = null,
+    onReorderByStep: ((Int) -> Unit)? = null,
+    cardTagPrefix: String = "library_item_card_",
+    staggerIndex: Int = 0
 ) {
+    val haptic = LocalHapticFeedback.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     var showMenu by remember { mutableStateOf(false) }
     var sliderVal by remember(movie.id, movie.userRating) {
         mutableFloatStateOf((if (movie.userRating in 1..10) movie.userRating else 8).toFloat())
@@ -1032,9 +1859,23 @@ fun LibraryItemCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("library_item_card_${movie.id}"),
+            .fluidMovieTileEntrance(itemKey = "$cardTagPrefix${movie.id}_$isCompactList", staggerIndex = staggerIndex)
+            .holdToReorderItem(
+                itemKey = movie.id,
+                enabled = onReorderByStep != null,
+                isGrid = false,
+                selectedCount = selectedCount,
+                isPartOfActiveMultiDrag = isPartOfActiveMultiDrag,
+                onGatherMultiSelected = onGatherMultiSelected,
+                onPickedUpChanged = onPickedUpChanged,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
+            .testTag("$cardTagPrefix${movie.id}"),
         cornerRadius = if (isCompactList) 16.dp else 22.dp,
-        onClick = onClick
+        onClick = {
+            if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        }
     ) {
         Row(
             modifier = Modifier
@@ -1063,24 +1904,34 @@ fun LibraryItemCard(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
                     Text(
                         text = movie.title.uppercase(),
-                        style = MaterialTheme.typography.titleMedium.copy(fontSize = if (isCompactList) 13.5.sp else 15.sp),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = if (isCompactList) 13.5.sp else 15.sp,
+                            lineHeight = if (isCompactList) 17.sp else 19.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
                         color = FrostWhite,
-                        maxLines = 1,
+                        maxLines = 3,
+                        softWrap = true,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 4.dp)
                     )
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        // Selection Checkbox for multi-delete
+                        // Selection Checkbox for multi-delete / multi-drag
                         IconButton(
-                            onClick = onToggleSelectForDeletion,
+                            onClick = {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleSelectForDeletion()
+                            },
                             modifier = Modifier
                                 .size(28.dp)
                                 .testTag("lib_select_checkbox_${movie.id}")
@@ -1095,7 +1946,10 @@ fun LibraryItemCard(
 
                         // Small Dustbin Icon for direct fast removal
                         IconButton(
-                            onClick = onRemove,
+                            onClick = {
+                                if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onRemove()
+                            },
                             modifier = Modifier
                                 .size(28.dp)
                                 .testTag("lib_dustbin_btn_${movie.id}")
@@ -1121,6 +1975,45 @@ fun LibraryItemCard(
                                 onDismissRequest = { showMenu = false },
                                 modifier = Modifier.clip(RoundedCornerShape(12.dp))
                             ) {
+                                if (onReorderByStep != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Move Up in List") },
+                                        onClick = {
+                                            showMenu = false
+                                            onReorderByStep(-1)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Move Down in List") },
+                                        onClick = {
+                                            showMenu = false
+                                            onReorderByStep(1)
+                                        }
+                                    )
+                                }
+                                if (onToggleLock != null) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (movie.isLocked) "Remove from Locked Folder" else "Move to Locked Folder",
+                                                color = if (movie.isLocked) ElectricCyan else FrostWhite
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (movie.isLocked) Icons.Default.LockOpen else Icons.Default.Lock,
+                                                contentDescription = null,
+                                                tint = if (movie.isLocked) ElectricCyan else SteelBlue,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showMenu = false
+                                            onToggleLock()
+                                        },
+                                        modifier = Modifier.testTag("card_menu_lock_${movie.id}")
+                                    )
+                                }
                                 if (!movie.userStatus.equals("Dropped", true)) {
                                     DropdownMenuItem(
                                         text = { Text("Move to Dropped") },
@@ -1150,7 +2043,7 @@ fun LibraryItemCard(
                             fontSize = 10.5.sp
                         ),
                         color = IcyBlue.copy(alpha = 0.80f),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -1282,6 +2175,101 @@ fun LibraryItemCard(
                             }
                         }
                     )
+                }
+
+                // Direct Rewatch Count Minus (-) & Plus (+) Bar for Rewatched Movies (prevents/undos accidental rewatch taps)
+                AnimatedVisibility(
+                    visible = isWatched && movie.rewatchCount >= 2 && onAdjustRewatchCount != null,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF101E30).copy(alpha = (0.88f * btnOpacity).coerceIn(0f, 1f)))
+                            .border(
+                                1.dp,
+                                ElectricCyan.copy(alpha = 0.42f * btnRim),
+                                RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("lib_rewatch_stepper_row_${movie.id}"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Replay,
+                                contentDescription = "Rewatches",
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Rewatched ${movie.rewatchCount}x",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = FrostWhite
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Minus (-) Button to reduce rewatch count (undo accidental touch)
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(Color(0xFF1A2E47).copy(alpha = (0.95f * btnOpacity).coerceIn(0f, 1f)))
+                                    .border(1.dp, IcyBlue.copy(alpha = 0.55f * btnRim), RoundedCornerShape(9.dp))
+                                    .clickable {
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onAdjustRewatchCount?.invoke(-1)
+                                    }
+                                    .testTag("lib_rewatch_minus_btn_${movie.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Remove,
+                                    contentDescription = "Reduce Rewatch Count",
+                                    tint = FrostWhite,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+
+                            Text(
+                                text = "${movie.rewatchCount}",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                                color = ElectricCyan,
+                                modifier = Modifier.testTag("lib_rewatch_count_value_${movie.id}")
+                            )
+
+                            // Plus (+) Button to increase rewatch count directly
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(ElectricCyan.copy(alpha = (0.28f * btnOpacity).coerceIn(0f, 1f)))
+                                    .border(1.dp, ElectricCyan.copy(alpha = 0.80f * btnRim), RoundedCornerShape(9.dp))
+                                    .clickable {
+                                        if (hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onAdjustRewatchCount?.invoke(1)
+                                    }
+                                    .testTag("lib_rewatch_plus_btn_${movie.id}"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Increase Rewatch Count",
+                                    tint = ElectricCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Only when Watched is clicked (`isWatched == true`) does the 1-to-10 Rating Slider show up

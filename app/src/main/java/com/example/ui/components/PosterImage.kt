@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
@@ -38,10 +39,10 @@ import com.example.ui.theme.SteelBlue
 /**
  * Reliable Movie Poster Loader that:
  * 1. Attaches Wikimedia/iTunes compliant User-Agent headers.
- * 2. Auto-heals missing or failed poster URLs in real time via repository.resolveBestPoster().
- * 3. Renders a clean loading state during Coil fetch and a consistent 'IMAGE NOT AVAILABLE'
+ * 2. Observes repository.refreshVersion so Reload Backend immediately re-fetches verified posters.
+ * 3. Auto-heals missing/bad poster URLs without corrupting valid trusted posters on transient errors.
+ * 4. Renders a clean loading state during Coil fetch and a consistent 'IMAGE NOT AVAILABLE'
  *    fallback graphic when no poster is available or Coil returns an error.
- *    Fallback UI is strictly suppressed while Coil State.Success is active.
  */
 @Composable
 fun MoviePosterImage(
@@ -56,8 +57,9 @@ fun MoviePosterImage(
     movieId: String = ""
 ) {
     val context = LocalContext.current
-    val repository = remember(context) { CineverseRepository(context) }
+    val repository = remember(context) { CineverseRepository.getInstance(context) }
     val sharedLoader = remember(context) { CineverseRepository.sharedImageLoader(context) }
+    val refreshVersion by repository.refreshVersion.collectAsStateWithLifecycle()
 
     val sigColor = remember(signatureColorHex) {
         try {
@@ -67,16 +69,16 @@ fun MoviePosterImage(
         }
     }
 
-    val initialUrl = remember(posterUrl, repository) {
+    val initialUrl = remember(posterUrl, refreshVersion, repository) {
         val clean = repository.sanitizePosterUrl(posterUrl)
-        if (clean in CineverseRepository.failedPosterUrls) "" else clean
+        if (clean in CineverseRepository.failedPosterUrls || repository.isLikelyBadPosterUrl(clean)) "" else clean
     }
 
-    var resolvedUrl by remember(initialUrl, title, releaseYear) { mutableStateOf(initialUrl) }
-    var attemptedCount by remember(initialUrl, title, releaseYear) { mutableIntStateOf(0) }
-    var isHealing by remember(initialUrl, title, releaseYear) { mutableStateOf(false) }
+    var resolvedUrl by remember(initialUrl, title, releaseYear, refreshVersion) { mutableStateOf(initialUrl) }
+    var attemptedCount by remember(initialUrl, title, releaseYear, refreshVersion) { mutableIntStateOf(0) }
+    var isHealing by remember(initialUrl, title, releaseYear, refreshVersion) { mutableStateOf(false) }
 
-    LaunchedEffect(initialUrl, title, releaseYear) {
+    LaunchedEffect(initialUrl, title, releaseYear, refreshVersion) {
         if (initialUrl.isBlank() && title.isNotBlank() && attemptedCount == 0) {
             attemptedCount = 1
             isHealing = true
@@ -86,16 +88,17 @@ fun MoviePosterImage(
                 releaseYear = if (releaseYear > 1900) releaseYear else 2024,
                 failedUrl = posterUrl
             )
-            if (healed.isNotBlank()) {
+            if (healed.isNotBlank() && !repository.isLikelyBadPosterUrl(healed)) {
                 resolvedUrl = healed
             }
             isHealing = false
         }
     }
 
-    val imageRequest = remember(resolvedUrl) {
+    val imageRequest = remember(resolvedUrl, refreshVersion) {
         ImageRequest.Builder(context)
             .data(resolvedUrl.ifBlank { null })
+            .setParameter("refresh_v", refreshVersion)
             .crossfade(true)
             .build()
     }
@@ -103,22 +106,31 @@ fun MoviePosterImage(
     val painter = rememberAsyncImagePainter(model = imageRequest, imageLoader = sharedLoader)
     val state = painter.state
 
-    // If the given URL fails to decode/fetch, record it as failed and heal from alternative backend sources
-    LaunchedEffect(state, resolvedUrl, title, releaseYear) {
-        if (state is AsyncImagePainter.State.Error && attemptedCount < 2 && title.isNotBlank()) {
-            attemptedCount += 1
-            isHealing = true
+    // Only auto-heal on Coil error if the URL is untrusted/bad or definitively broken (404/410) —
+    // NEVER replace a valid trusted studio poster with a random fallback on a transient network glitch!
+    LaunchedEffect(state, resolvedUrl, title, releaseYear, refreshVersion) {
+        if (state is AsyncImagePainter.State.Error && attemptedCount < 1 && title.isNotBlank()) {
             val failed = resolvedUrl
-            val healed = repository.healFailedPoster(
-                movieId = movieId,
-                title = title,
-                releaseYear = if (releaseYear > 1900) releaseYear else 2024,
-                failedUrl = failed
-            )
-            if (healed.isNotBlank() && healed != failed) {
-                resolvedUrl = healed
+            val throwableMsg = state.result.throwable.message.orEmpty()
+            val isDefinitiveHttpFailure = throwableMsg.contains("404") || throwableMsg.contains("410")
+            val shouldHeal = failed.isBlank() ||
+                repository.isLikelyBadPosterUrl(failed) ||
+                !repository.isTrustedPosterHost(failed) ||
+                isDefinitiveHttpFailure
+            if (shouldHeal) {
+                attemptedCount += 1
+                isHealing = true
+                val healed = repository.healFailedPoster(
+                    movieId = movieId,
+                    title = title,
+                    releaseYear = if (releaseYear > 1900) releaseYear else 2024,
+                    failedUrl = failed
+                )
+                if (healed.isNotBlank() && healed != failed && !repository.isLikelyBadPosterUrl(healed)) {
+                    resolvedUrl = healed
+                }
+                isHealing = false
             }
-            isHealing = false
         }
     }
 

@@ -1,379 +1,549 @@
 package com.example.ui.components
 
+import android.os.Build
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
 import com.example.ui.theme.LocalThemeMode
 import com.example.ui.theme.ThemeMode
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.random.Random
 
 /**
- * Standout 4-Theme Atmospheric Engine (Liquid Glass, Prism Glass, Bioluminescent Neon, Smoky Frosted Obsidian).
- * Completely eradicates Ghost Lights Mode in favor of vibrant optical glass lighting and reactive touch physics.
+ * Represents a single scattered, smaller soft-breathing light popup that breathes in and out at a
+ * random screen position, then relocates to a new random coordinate and theme color whenever its
+ * breath fades completely to 0.
+ */
+private class AmbientBreathingNode(
+    var normalizedX: Float,
+    var normalizedY: Float,
+    var radiusFraction: Float,
+    var colorIndex: Int,
+    var secondaryColorIndex: Int,
+    val phaseOffsetRad: Float,
+    val speedMultiplier: Float,
+    var lastCycleIndex: Int = 0
+)
+
+/**
+ * Dynamic 90fps+ Multicolour Breathing Background Engine (`LiquidGlassAtmosphere`):
+ * 1. Smaller, less-spreading multicolour breathing light popups inspired by the active `ThemeMode` +
+ *    `accentColor`, scattered all around the screen. Whenever a popup finishes a breath cycle (at zero
+ *    opacity), it seamlessly relocates to a new random screen coordinate and theme palette color.
+ * 2. Interactive Soft Touch Breathing Ripple (+25% visibility & responsiveness, zero hard lines):
+ *    Touching or gliding across the screen produces a responsive, soft multi-layered breathing ripple
+ *    that follows and expands smoothly without any hard ring strokes.
  */
 @Composable
 fun LiquidGlassAtmosphere(
     modifier: Modifier = Modifier,
     accentColor: Color = Color(0xFF54C8F5),
+    overlay: @Composable BoxScope.() -> Unit = {},
     content: @Composable () -> Unit
 ) {
     val themeMode = LocalThemeMode.current
+    val context = LocalContext.current
+    val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "ambient_multi_lights")
+    // Theme-inspired multicolour palette (6 harmonic colours per theme mode)
+    val themePalette: List<Color> = remember(themeMode, accentColor) {
+        when (themeMode) {
+            ThemeMode.LIQUID_GLASS -> listOf(
+                accentColor,
+                Color(0xFF7B2CBF), // Deep Amethyst Violet
+                Color(0xFF00E5FF), // Liquid Cyan
+                Color(0xFFE040FB), // Luminous Orchid
+                Color(0xFF3A86FF), // Azure Sapphire
+                Color(0xFF00F5D4)  // Mint Aqua
+            )
+            ThemeMode.PRISM_GLASS -> listOf(
+                Color(0xFFFF007F), // Prism Rose Magenta
+                Color(0xFF00F5D4), // Prism Cyan
+                Color(0xFF4361EE), // Electric Indigo
+                Color(0xFFFFB703), // Refracted Gold
+                Color(0xFF9D4EDD), // Spectral Violet
+                accentColor
+            )
+            ThemeMode.BIOLUMINESCENT_NEON -> listOf(
+                Color(0xFF00FFA3), // Bioluminescent Seafoam
+                Color(0xFF00E5FF), // Deep Abyssal Cyan
+                Color(0xFF7209B7), // Ultraviolet Jellyfish
+                Color(0xFFFF2A85), // Bioluminescent Coral
+                Color(0xFF0096C7), // Pelagic Blue
+                accentColor
+            )
+            ThemeMode.SMOKY_OBSIDIAN -> listOf(
+                accentColor,
+                Color(0xFF94A3B8), // Smoky Frosted Silver
+                Color(0xFF6D28D9), // Obsidian Amethyst Smoke
+                Color(0xFF0F766E), // Deep Smoky Teal
+                Color(0xFFD97706), // Warm Amber Ember
+                Color(0xFF475569)  // Slate Mist
+            )
+            ThemeMode.TRUE_LIQUID_GLASS -> listOf(
+                accentColor,
+                Color(0xFF00F5D4), // Crystal Caustic Aqua
+                Color(0xFF38BDF8), // Optical Sky Prism
+                Color(0xFFFF4D9D), // Spectral Dispersion Rose
+                Color(0xFFFFD166), // Refracted Solar Gold
+                Color(0xFFA855F7)  // Thin-Film Violet
+            )
+            ThemeMode.H2O -> listOf(
+                accentColor,
+                Color(0xFF38BDF8), // Clear Ocean Sky
+                Color(0xFF60A5FA), // Optical Sapphire
+                Color(0xFF22D3EE), // Pure H2O Aqua
+                Color(0xFFC084FC), // Subtle Prismatic Violet
+                Color(0xFFFB7185)  // Warm Refracted Coral
+            )
+        }
+    }
 
-    val t1 by infiniteTransition.animateFloat(
+    // 16 smaller, less-spreading breathing light popups scattered across a stratified random grid
+    // so they appear all around the screen rather than merging into a single giant blob.
+    val randomGen = remember { Random(System.currentTimeMillis()) }
+    val breathingNodes = remember {
+        val count = 16
+        List(count) { idx ->
+            val gridCol = idx % 4
+            val gridRow = idx / 4
+            val baseX = (gridCol + 0.15f + randomGen.nextFloat() * 0.70f) / 4f
+            val baseY = (gridRow + 0.15f + randomGen.nextFloat() * 0.70f) / 4f
+            AmbientBreathingNode(
+                normalizedX = baseX.coerceIn(0.05f, 0.95f),
+                normalizedY = baseY.coerceIn(0.05f, 0.95f),
+                // Smaller, tighter spread so individual random popups are clearly distinct around the screen
+                radiusFraction = 0.16f + randomGen.nextFloat() * 0.14f,
+                colorIndex = idx % 6,
+                secondaryColorIndex = (idx + 2) % 6,
+                phaseOffsetRad = (idx * (2.0 * PI / count.toDouble())).toFloat(),
+                speedMultiplier = 0.82f + (idx % 5) * 0.14f
+            )
+        }
+    }
+
+    // Continuous master phase clock driving the asynchronous breathing cycles
+    val infiniteTransition = rememberInfiniteTransition(label = "multicolour_random_breathing")
+    val masterPhase by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = 2f * Math.PI.toFloat(),
+        targetValue = (20.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = LinearEasing),
+            animation = tween(durationMillis = 48000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "t1"
+        label = "master_breathing_phase"
     )
 
-    val t2 by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 2f * Math.PI.toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
+    // Touch state: keeps the background breathing AND drives a 25% more visible & interactive soft touch breathing ripple
+    var isFingerTouching by remember { mutableStateOf(false) }
+    var touchEnergyAccumulator by remember { mutableFloatStateOf(0f) }
+    var targetTouchPoint by remember { mutableStateOf(Offset(540f, 960f)) }
+    var targetTouchVelocity by remember { mutableStateOf(Offset.Zero) }
+    var touchColorSeed by remember { mutableIntStateOf(0) }
+
+    val smoothTouchVelocity by animateOffsetAsState(
+        targetValue = if (isFingerTouching) targetTouchVelocity else Offset.Zero,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 110f
         ),
-        label = "t2"
+        label = "smooth_touch_velocity"
     )
 
-    val t3 by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 2f * Math.PI.toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
+    val touchBreathingAwakening by animateFloatAsState(
+        targetValue = if (isFingerTouching) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (isFingerTouching) 500 else 1500,
+            easing = FastOutSlowInEasing
         ),
-        label = "t3"
+        label = "touch_breathing_awakening"
     )
 
-    val pulse1 by infiniteTransition.animateFloat(
-        initialValue = 0.65f,
-        targetValue = 1.45f,
+    val smoothTouchPhaseShift by animateFloatAsState(
+        targetValue = touchEnergyAccumulator,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 34f
+        ),
+        label = "smooth_touch_phase_shift"
+    )
+
+    // Smoothly interpolated touch center, mid wake & trailing bloom for interactive responsiveness
+    val smoothTouchCenter by animateOffsetAsState(
+        targetValue = targetTouchPoint,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 165f
+        ),
+        label = "smooth_touch_ripple_center"
+    )
+
+    val smoothTouchWake by animateOffsetAsState(
+        targetValue = smoothTouchCenter,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 75f
+        ),
+        label = "smooth_touch_ripple_wake"
+    )
+
+    val smoothTouchTail by animateOffsetAsState(
+        targetValue = smoothTouchWake,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 38f
+        ),
+        label = "smooth_touch_ripple_tail"
+    )
+
+    // Soft touch ripple alpha & outward breathing expansion (zero hard lines, pure radial gradient)
+    val touchRippleAlpha by animateFloatAsState(
+        targetValue = if (isFingerTouching) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (isFingerTouching) 260 else 1350,
+            easing = FastOutSlowInEasing
+        ),
+        label = "touch_ripple_alpha"
+    )
+
+    val touchRippleSpread by animateFloatAsState(
+        targetValue = if (isFingerTouching) 1.0f else 1.42f,
+        animationSpec = tween(
+            durationMillis = if (isFingerTouching) 440 else 1350,
+            easing = FastOutSlowInEasing
+        ),
+        label = "touch_ripple_spread"
+    )
+
+    val touchBreathWave by infiniteTransition.animateFloat(
+        initialValue = 0.84f,
+        targetValue = 1.20f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1650, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "pulse1"
+        label = "touch_breath_wave"
     )
 
-    val pulse2 by infiniteTransition.animateFloat(
-        initialValue = 1.35f,
-        targetValue = 0.60f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse2"
-    )
+    // Shared optical field published ONLY when 5th (TRUE_LIQUID_GLASS) or 6th (H2O) theme is active
+    val opticalField = remember { LiquidGlassOpticalField() }
+    val isOpticalLensTheme = themeMode == ThemeMode.TRUE_LIQUID_GLASS || themeMode == ThemeMode.H2O
+    val contentOriginRef = remember { mutableStateOf(Offset.Zero) }
+    val glycerinContentShader = remember(themeMode) {
+        if (themeMode == ThemeMode.TRUE_LIQUID_GLASS && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            createGlycerinContentRenderShader()
+        } else {
+            null
+        }
+    }
+    val h2oContentShader = remember(themeMode) {
+        if (themeMode == ThemeMode.H2O && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            createH2OContentRenderShader()
+        } else {
+            null
+        }
+    }
 
-    val pulse3 by infiniteTransition.animateFloat(
-        initialValue = 0.70f,
-        targetValue = 1.38f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse3"
-    )
+    DisposableEffect(isOpticalLensTheme, reducedMotion) {
+        opticalField.reducedMotion = reducedMotion
+        if (!isOpticalLensTheme) {
+            opticalField.navActive = false
+            opticalField.touchEnergy = 0f
+        }
+        onDispose {
+            if (!isOpticalLensTheme) {
+                opticalField.navActive = false
+                opticalField.touchEnergy = 0f
+            }
+        }
+    }
 
-    // Touch interaction tracking
-    var touchPos by remember { mutableStateOf<Offset?>(null) }
-    var isTouching by remember { mutableStateOf(false) }
-
-    val touchAlpha by animateFloatAsState(
-        targetValue = if (isTouching) 0.72f else 0f,
-        animationSpec = tween(durationMillis = if (isTouching) 140 else 850),
-        label = "touch_alpha"
-    )
-
-    val animatedTouchX by animateFloatAsState(
-        targetValue = touchPos?.x ?: 500f,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "touch_x"
-    )
-
-    val animatedTouchY by animateFloatAsState(
-        targetValue = touchPos?.y ?: 800f,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "touch_y"
-    )
-
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    while (true) {
-                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull()
-                        if (change != null) {
-                            if (change.pressed) {
-                                touchPos = change.position
-                                isTouching = true
+    CompositionLocalProvider(LocalLiquidGlassOpticalField provides opticalField) {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val activeChange = event.changes.firstOrNull { it.pressed }
+                            if (activeChange != null) {
+                                if (!isFingerTouching) {
+                                    touchEnergyAccumulator = (touchEnergyAccumulator + 0.65f) % 62.8f
+                                    touchColorSeed = (touchColorSeed + 1) % 6
+                                    targetTouchVelocity = Offset.Zero
+                                } else {
+                                    touchEnergyAccumulator = (touchEnergyAccumulator + 0.024f) % 62.8f
+                                    val delta = activeChange.position - targetTouchPoint
+                                    targetTouchVelocity = Offset(
+                                        x = delta.x.coerceIn(-48f, 48f),
+                                        y = delta.y.coerceIn(-48f, 48f)
+                                    )
+                                }
+                                targetTouchPoint = activeChange.position
+                                isFingerTouching = true
                             } else {
-                                isTouching = false
+                                isFingerTouching = false
+                                targetTouchVelocity = Offset.Zero
                             }
+                        }
+                    }
+                }
+        ) {
+            // Composited background + screen content layer: when 5th (TRUE_LIQUID_GLASS) or 6th (H2O)
+            // theme is active on Android 13+, applies live GPU RenderEffect so the floating nav bar
+            // capsule, sliding droplet, and touch lens physically refract, magnify, and bend real
+            // movie posters, cards, text, and background lights underneath!
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (isOpticalLensTheme && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            Modifier
+                                .onGloballyPositioned { coords ->
+                                    contentOriginRef.value = coords.positionInWindow()
+                                }
+                                .graphicsLayer {
+                                    @Suppress("UNUSED_VARIABLE")
+                                    val tick = opticalField.frameTick
+                                    renderEffect = when (themeMode) {
+                                        ThemeMode.TRUE_LIQUID_GLASS -> glycerinContentShader?.let { shader ->
+                                            buildGlycerinContentRenderEffect(
+                                                shader = shader,
+                                                widthPx = size.width,
+                                                heightPx = size.height,
+                                                contentOriginInWindow = contentOriginRef.value,
+                                                opticalField = opticalField
+                                            )
+                                        }
+                                        ThemeMode.H2O -> h2oContentShader?.let { shader ->
+                                            buildH2OContentRenderEffect(
+                                                shader = shader,
+                                                widthPx = size.width,
+                                                heightPx = size.height,
+                                                contentOriginInWindow = contentOriginRef.value,
+                                                opticalField = opticalField
+                                            )
+                                        }
+                                        else -> null
+                                    }
+                                }
                         } else {
-                            isTouching = false
+                            Modifier
+                        }
+                    )
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val width = size.width.coerceAtLeast(1f)
+                    val height = size.height.coerceAtLeast(1f)
+                    val maxDim = size.maxDimension.coerceAtLeast(1f)
+
+                    val isOpticalTheme = themeMode == ThemeMode.TRUE_LIQUID_GLASS || themeMode == ThemeMode.H2O
+                    val baseColor = when (themeMode) {
+                        ThemeMode.LIQUID_GLASS -> Color(0xFF04070D)
+                        ThemeMode.PRISM_GLASS -> Color(0xFF050811)
+                        ThemeMode.BIOLUMINESCENT_NEON -> Color(0xFF02060D)
+                        ThemeMode.SMOKY_OBSIDIAN -> Color(0xFF06080C)
+                        ThemeMode.TRUE_LIQUID_GLASS -> Color(0xFF04070D)
+                        ThemeMode.H2O -> Color(0xFF04070D)
+                    }
+                    drawRect(color = baseColor)
+
+                    if (isOpticalTheme) {
+                        for (slot in opticalField.orbs) {
+                            slot.alpha = 0f
+                        }
+                    }
+
+            // 1. Scattered Smaller Multicolour Breathing Light Popups all around the screen
+            val intensityMultiplier = 1f + 0.45f * touchBreathingAwakening
+            val radiusExpansion = 1f + 0.10f * touchBreathingAwakening
+
+            breathingNodes.forEachIndexed { index, node ->
+                val totalPhase =
+                    masterPhase * node.speedMultiplier + node.phaseOffsetRad + smoothTouchPhaseShift * (0.35f + (index % 5) * 0.07f)
+
+                // Each full breath cycle is 2π: when sin(totalPhase) is at -π/2 (breath = 0),
+                // pick a new scattered random coordinate on the screen & fresh theme palette colors!
+                val currentCycle = ((totalPhase + (PI / 2.0)) / (2.0 * PI)).toInt()
+                if (currentCycle != node.lastCycleIndex) {
+                    node.lastCycleIndex = currentCycle
+                    // Keep popups well-scattered across all quadrants of the screen
+                    val targetQuadrant = (index + currentCycle) % 16
+                    val qCol = targetQuadrant % 4
+                    val qRow = targetQuadrant / 4
+                    node.normalizedX = ((qCol + 0.12f + randomGen.nextFloat() * 0.76f) / 4f).coerceIn(0.05f, 0.95f)
+                    node.normalizedY = ((qRow + 0.12f + randomGen.nextFloat() * 0.76f) / 4f).coerceIn(0.05f, 0.95f)
+                    node.radiusFraction = 0.16f + randomGen.nextFloat() * 0.14f
+                    node.colorIndex = randomGen.nextInt(themePalette.size)
+                    node.secondaryColorIndex =
+                        (node.colorIndex + 1 + randomGen.nextInt(themePalette.size - 1)) % themePalette.size
+                }
+
+                // Smooth 0.0 -> 1.0 -> 0.0 sinusoidal breathing envelope
+                val rawBreath = ((sin(totalPhase.toDouble()) + 1.0) * 0.5).toFloat()
+                // Smoothstep curve so each popup fades in and out organically
+                val smoothBreath = rawBreath * rawBreath * (3f - 2f * rawBreath)
+
+                val effectiveBreath = (smoothBreath * intensityMultiplier).coerceIn(0f, 1.35f)
+                if (effectiveBreath > 0.01f) {
+                    val primaryColor = themePalette[node.colorIndex % themePalette.size]
+                    val secondaryColor = themePalette[node.secondaryColorIndex % themePalette.size]
+
+                    // Gentle local drift while breathing in place
+                    val driftX = cos((totalPhase * 0.5f).toDouble()).toFloat() * width * 0.022f
+                    val driftY = sin((totalPhase * 0.5f).toDouble()).toFloat() * height * 0.022f
+
+                    val center = Offset(
+                        x = (width * node.normalizedX + driftX).coerceIn(0f, width),
+                        y = (height * node.normalizedY + driftY).coerceIn(0f, height)
+                    )
+
+                    // Smaller, tighter radius so individual popups are distinct and scattered around the screen
+                    val radius = (maxDim * node.radiusFraction * (0.78f + 0.26f * smoothBreath) * radiusExpansion)
+                        .coerceAtLeast(32f)
+
+                    val coreAlpha = (0.165f * effectiveBreath).coerceIn(0f, 0.28f)
+                    val midAlpha = (0.092f * effectiveBreath).coerceIn(0f, 0.17f)
+                    val outerAlpha = (0.032f * effectiveBreath).coerceIn(0f, 0.07f)
+
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                primaryColor.copy(alpha = coreAlpha),
+                                secondaryColor.copy(alpha = midAlpha),
+                                primaryColor.copy(alpha = outerAlpha),
+                                Color.Transparent
+                            ),
+                            center = center,
+                            radius = radius
+                        ),
+                        center = center,
+                        radius = radius
+                    )
+
+                    if (isOpticalTheme) {
+                        // Keep the 6 brightest live breathing orbs in opticalField for real-time edge refraction
+                        var minSlotIdx = 0
+                        var minSlotAlpha = opticalField.orbs[0].alpha
+                        for (s in 1 until opticalField.orbs.size) {
+                            if (opticalField.orbs[s].alpha < minSlotAlpha) {
+                                minSlotAlpha = opticalField.orbs[s].alpha
+                                minSlotIdx = s
+                            }
+                        }
+                        if (coreAlpha > minSlotAlpha) {
+                            val slot = opticalField.orbs[minSlotIdx]
+                            slot.x = center.x
+                            slot.y = center.y
+                            slot.radius = radius
+                            slot.r = primaryColor.red
+                            slot.g = primaryColor.green
+                            slot.b = primaryColor.blue
+                            slot.alpha = coreAlpha
                         }
                     }
                 }
             }
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val width = size.width
-            val height = size.height
-            if (width <= 0f || height <= 0f) return@Canvas
 
-            when (themeMode) {
-                ThemeMode.LIQUID_GLASS -> {
-                    drawRect(color = Color(0xFF04070D))
-
-                    val x1 = width * (0.72f + 0.18f * cos(t1))
-                    val y1 = height * (0.16f + 0.12f * sin(t1))
-                    val r1 = width * 0.62f * pulse1
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFE040FB).copy(alpha = 0.22f * pulse1),
-                                Color(0xFF7B2CBF).copy(alpha = 0.14f),
-                                Color.Transparent
-                            ),
-                            center = Offset(x1, y1),
-                            radius = r1
-                        ),
-                        center = Offset(x1, y1),
-                        radius = r1
-                    )
-
-                    val x2 = width * (0.20f + 0.18f * sin(t2))
-                    val y2 = height * (0.44f + 0.14f * cos(t2))
-                    val r2 = width * 0.58f * pulse2
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF00F5D4).copy(alpha = 0.20f * pulse2),
-                                Color(0xFF0077B6).copy(alpha = 0.13f),
-                                Color.Transparent
-                            ),
-                            center = Offset(x2, y2),
-                            radius = r2
-                        ),
-                        center = Offset(x2, y2),
-                        radius = r2
-                    )
-
-                    val x3 = width * (0.76f + 0.14f * cos(t3))
-                    val y3 = height * (0.74f + 0.11f * sin(t3))
-                    val r3 = width * 0.66f * pulse3
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF7209B7).copy(alpha = 0.24f),
-                                Color(0xFF3A0CA3).copy(alpha = 0.14f),
-                                Color.Transparent
-                            ),
-                            center = Offset(x3, y3),
-                            radius = r3
-                        ),
-                        center = Offset(x3, y3),
-                        radius = r3
-                    )
-
-                    val x5 = width * (0.46f + 0.15f * sin(t3))
-                    val y5 = height * (0.12f + 0.08f * cos(t1))
-                    val r5 = width * 0.64f * pulse2
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                accentColor.copy(alpha = 0.26f * pulse2),
-                                accentColor.copy(alpha = 0.09f),
-                                Color.Transparent
-                            ),
-                            center = Offset(x5, y5),
-                            radius = r5
-                        ),
-                        center = Offset(x5, y5),
-                        radius = r5
-                    )
-                }
-
-                ThemeMode.PRISM_GLASS -> {
-                    drawRect(color = Color(0xFF050811))
-
-                    val cx1 = width * (0.25f + 0.22f * cos(t1))
-                    val cy1 = height * (0.22f + 0.15f * sin(t2))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF00F5D4).copy(alpha = 0.26f * pulse1),
-                                Color(0xFF4361EE).copy(alpha = 0.15f),
-                                Color.Transparent
-                            ),
-                            center = Offset(cx1, cy1),
-                            radius = width * 0.68f
-                        ),
-                        center = Offset(cx1, cy1),
-                        radius = width * 0.68f
-                    )
-
-                    val cx2 = width * (0.78f + 0.18f * sin(t2))
-                    val cy2 = height * (0.50f + 0.18f * cos(t1))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFFF007F).copy(alpha = 0.22f * pulse2),
-                                Color(0xFF00E5FF).copy(alpha = 0.12f),
-                                Color.Transparent
-                            ),
-                            center = Offset(cx2, cy2),
-                            radius = width * 0.62f
-                        ),
-                        center = Offset(cx2, cy2),
-                        radius = width * 0.62f
-                    )
-
-                    val cx3 = width * (0.45f + 0.20f * cos(t3))
-                    val cy3 = height * (0.82f + 0.10f * sin(t3))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFB5179E).copy(alpha = 0.25f * pulse3),
-                                accentColor.copy(alpha = 0.14f),
-                                Color.Transparent
-                            ),
-                            center = Offset(cx3, cy3),
-                            radius = width * 0.70f
-                        ),
-                        center = Offset(cx3, cy3),
-                        radius = width * 0.70f
-                    )
-                }
-
-                ThemeMode.BIOLUMINESCENT_NEON -> {
-                    drawRect(color = Color(0xFF02060D))
-
-                    val bx1 = width * (0.50f + 0.25f * sin(t1))
-                    val by1 = height * (0.20f + 0.12f * cos(t2))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF00FFA3).copy(alpha = 0.28f * pulse1),
-                                Color(0xFF00B4D8).copy(alpha = 0.16f),
-                                Color.Transparent
-                            ),
-                            center = Offset(bx1, by1),
-                            radius = width * 0.72f * pulse1
-                        ),
-                        center = Offset(bx1, by1),
-                        radius = width * 0.72f * pulse1
-                    )
-
-                    val bx2 = width * (0.22f + 0.18f * cos(t2))
-                    val by2 = height * (0.65f + 0.15f * sin(t3))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF00E5FF).copy(alpha = 0.26f * pulse2),
-                                Color(0xFF7209B7).copy(alpha = 0.15f),
-                                Color.Transparent
-                            ),
-                            center = Offset(bx2, by2),
-                            radius = width * 0.65f * pulse2
-                        ),
-                        center = Offset(bx2, by2),
-                        radius = width * 0.65f * pulse2
-                    )
-
-                    val bx3 = width * (0.80f + 0.14f * sin(t3))
-                    val by3 = height * (0.78f + 0.12f * cos(t1))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFFF007F).copy(alpha = 0.22f * pulse3),
-                                accentColor.copy(alpha = 0.12f),
-                                Color.Transparent
-                            ),
-                            center = Offset(bx3, by3),
-                            radius = width * 0.58f
-                        ),
-                        center = Offset(bx3, by3),
-                        radius = width * 0.58f
-                    )
-                }
-
-                ThemeMode.SMOKY_OBSIDIAN -> {
-                    drawRect(color = Color(0xFF06080C))
-
-                    val sx1 = width * (0.28f + 0.12f * cos(t1))
-                    val sy1 = height * (0.18f + 0.08f * sin(t1))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFFD8E2EF).copy(alpha = 0.15f * pulse1),
-                                accentColor.copy(alpha = 0.10f),
-                                Color.Transparent
-                            ),
-                            center = Offset(sx1, sy1),
-                            radius = width * 0.65f
-                        ),
-                        center = Offset(sx1, sy1),
-                        radius = width * 0.65f
-                    )
-
-                    val sx2 = width * (0.74f + 0.12f * sin(t2))
-                    val sy2 = height * (0.72f + 0.10f * cos(t2))
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                accentColor.copy(alpha = 0.18f * pulse2),
-                                Color(0xFF1E293B).copy(alpha = 0.22f),
-                                Color.Transparent
-                            ),
-                            center = Offset(sx2, sy2),
-                            radius = width * 0.70f
-                        ),
-                        center = Offset(sx2, sy2),
-                        radius = width * 0.70f
-                    )
-                }
+            if (isOpticalTheme) {
+                val ripplePrimary = themePalette[touchColorSeed % themePalette.size]
+                opticalField.screenW = width
+                opticalField.screenH = height
+                opticalField.touchX = smoothTouchCenter.x
+                opticalField.touchY = smoothTouchCenter.y
+                opticalField.touchVelX = smoothTouchVelocity.x
+                opticalField.touchVelY = smoothTouchVelocity.y
+                opticalField.touchEnergy = touchRippleAlpha
+                opticalField.touchSpread = touchRippleSpread
+                opticalField.touchPrimaryR = ripplePrimary.red
+                opticalField.touchPrimaryG = ripplePrimary.green
+                opticalField.touchPrimaryB = ripplePrimary.blue
+                opticalField.waveTime = masterPhase * 0.48f + smoothTouchPhaseShift * 0.65f
+                opticalField.reducedMotion = reducedMotion
+                opticalField.frameTick = opticalField.frameTick + 1
             }
 
-            if (touchAlpha > 0.01f) {
-                val touchOffset = Offset(animatedTouchX, animatedTouchY)
-                val touchRadius = width * 0.54f
+            // 2. Interactive Soft Touch Breathing Ripple (25% more visible & interactive, zero hard lines)
+            if (touchRippleAlpha > 0.005f) {
+                val ripplePrimary = themePalette[touchColorSeed % themePalette.size]
+                val rippleSecondary = themePalette[(touchColorSeed + 2) % themePalette.size]
+
+                // Layer A: Trailing soft ambient ripple tail for fluid motion interactivity
+                val tailRippleRadius =
+                    (width * 0.56f * touchRippleSpread * touchBreathWave).coerceAtLeast(36f)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            accentColor.copy(alpha = 0.38f * touchAlpha),
-                            Color.White.copy(alpha = 0.16f * touchAlpha),
-                            Color(0xFF00F5D4).copy(alpha = 0.12f * touchAlpha),
+                            rippleSecondary.copy(alpha = 0.095f * touchRippleAlpha),
+                            accentColor.copy(alpha = 0.055f * touchRippleAlpha),
                             Color.Transparent
                         ),
-                        center = touchOffset,
-                        radius = touchRadius
+                        center = smoothTouchTail,
+                        radius = tailRippleRadius
                     ),
-                    center = touchOffset,
-                    radius = touchRadius
+                    center = smoothTouchTail,
+                    radius = tailRippleRadius
+                )
+
+                // Layer B: Mid expanding soft breathing ripple wave (+25% visibility)
+                val outerRippleRadius =
+                    (width * 0.46f * touchRippleSpread * touchBreathWave).coerceAtLeast(32f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            rippleSecondary.copy(alpha = 0.125f * touchRippleAlpha),
+                            accentColor.copy(alpha = 0.085f * touchRippleAlpha),
+                            ripplePrimary.copy(alpha = 0.038f * touchRippleAlpha),
+                            Color.Transparent
+                        ),
+                        center = smoothTouchWake,
+                        radius = outerRippleRadius
+                    ),
+                    center = smoothTouchWake,
+                    radius = outerRippleRadius
+                )
+
+                // Layer C: Inner soft breathing ripple bloom (+25% visibility, zero hard lines)
+                val innerRippleRadius =
+                    (width * 0.34f * touchRippleSpread * (2.04f - touchBreathWave)).coerceAtLeast(24f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.075f * touchRippleAlpha),
+                            accentColor.copy(alpha = 0.185f * touchRippleAlpha),
+                            ripplePrimary.copy(alpha = 0.125f * touchRippleAlpha),
+                            rippleSecondary.copy(alpha = 0.058f * touchRippleAlpha),
+                            Color.Transparent
+                        ),
+                        center = smoothTouchCenter,
+                        radius = innerRippleRadius
+                    ),
+                    center = smoothTouchCenter,
+                    radius = innerRippleRadius
                 )
             }
         }
 
-        content()
+                content()
+            }
+
+            overlay()
+        }
     }
 }

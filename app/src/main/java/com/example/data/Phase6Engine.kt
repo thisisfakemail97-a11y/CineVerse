@@ -9,6 +9,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Phase 6 Engine:
@@ -67,7 +68,7 @@ class Phase6Engine(
         if (viewingHistory.size > totalSessions) {
             totalSessions = viewingHistory.size
         }
-        val totalHours = Math.round((totalMinutes / 60.0) * 10.0) / 10.0
+        val totalHours = ((totalMinutes / 60.0) * 10.0).roundToInt() / 10.0
 
         val topGenres = watchedItems
             .flatMap { it.genres }
@@ -877,6 +878,535 @@ class Phase6Engine(
 
     // ==================== 8. MULTI-CRITERIA MOVIE FILTERS & SORT ====================
 
+    fun resolveCanonicalGenres(
+        title: String,
+        existingGenres: List<String> = emptyList(),
+        synopsis: String = "",
+        director: String = "",
+        mainCast: List<String> = emptyList(),
+        contentType: String = "Movie"
+    ): List<String> {
+        val result = linkedSetOf<String>()
+        val titleClean = title.trim().lowercase()
+            .replace(Regex("""\s*\(\d{4}.*?\)$"""), "")
+            .trim()
+        val textBlob = "$synopsis $director ${mainCast.joinToString(" ")}".lowercase()
+
+        // 1. Known Title & Franchise Canonical Genre Mapping
+        val knownTitleGenres = lookupKnownTitleGenres(titleClean)
+        result.addAll(knownTitleGenres)
+
+        // 2. Parse & split existing raw genres (handles composite tags like "Sci-Fi & Fantasy", "Action & Adventure")
+        val placeholderTags = setOf("cinema", "movie", "film", "series", "web series", "tv show", "feature")
+        val isLegacyPlaceholderOnly = existingGenres.isEmpty() ||
+            existingGenres.all { it.trim().lowercase() in placeholderTags } ||
+            (existingGenres.map { it.trim().lowercase() }.toSet() == setOf("cinema", "drama") &&
+                (knownTitleGenres.isNotEmpty() || synopsis.contains(" — Movie") || synopsis.contains(" — Web Series"))) ||
+            (existingGenres.map { it.trim().lowercase() }.toSet() == setOf("drama", "thriller", "series") &&
+                (knownTitleGenres.isNotEmpty() || synopsis.contains(" — Web Series")))
+
+        for (raw in existingGenres) {
+            if (isLegacyPlaceholderOnly && raw.trim().lowercase() in setOf("cinema", "drama", "thriller", "movie", "series", "web series")) {
+                continue
+            }
+            result.addAll(expandRawGenreTag(raw))
+        }
+
+        // 3. Infer genres from synopsis, Wikipedia description, director, and cast keywords
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "comedy", "comedic", "hilarious", "satire", "satirical", "sitcom", "parody",
+                    "slapstick", "rom-com", "romantic comedy", "dark comedy", "black comedy",
+                    "stand-up", "spoof", "wisecracking", "foul-mouthed", "teddy bear", "talking bear",
+                    "bumbling", "misadventure", "hilarity", "prank", "funny", "humor", "humour",
+                    "seth macfarlane", "judd apatow", "edgar wright", "taika waititi", "shane black",
+                    "priyadarshan", "rohit shetty", "rajkumar hirani"
+                )
+            )
+        ) {
+            result.add("Comedy")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "sci-fi", "science fiction", "science-fiction", "cyberpunk", "dystopian",
+                    "time travel", "interstellar", "spacecraft", "spaceship", "alien", "extraterrestrial",
+                    "multiverse", "quantum", "android", "artificial intelligence", "post-apocalyptic",
+                    "futuristic", "parallel universe", "wormhole", "clone", "telekinesis"
+                )
+            )
+        ) {
+            result.add("Sci-Fi")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "action", "martial arts", "superhero", "assassin", "mercenary", "commando",
+                    "special forces", "gunfight", "high-octane", "vigilante", "explosion",
+                    "secret agent", "espionage", "warpath", "gladiator", "bounty hunter"
+                )
+            )
+        ) {
+            result.add("Action")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "thriller", "suspense", "suspenseful", "psychological", "paranoia", "hostage",
+                    "stalker", "kidnap", "kidnapping", "serial killer", "psychopath", "psychopathic",
+                    "cat-and-mouse", "manhunt", "conspiracy", "survival", "terror"
+                )
+            )
+        ) {
+            result.add("Thriller")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "mystery", "whodunit", "detective", "investigation", "investigate", "clue",
+                    "riddle", "disappearance", "missing person", "unsolved", "enigma", "sleuth"
+                )
+            )
+        ) {
+            result.add("Mystery")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "adventure", "expedition", "treasure", "quest", "journey", "voyage",
+                    "explorer", "jungle", "island", "mythical", "magical", "odyssey", "pirate",
+                    "dinosaur", "wizard", "middle-earth"
+                )
+            )
+        ) {
+            result.add("Adventure")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "crime", "heist", "mafia", "gangster", "mob", "mobster", "cartel",
+                    "drug lord", "underworld", "bank robber", "robbery", "hitman", "murder",
+                    "homicide", "syndicate", "corruption", "true crime", "noir", "neo-noir"
+                )
+            )
+        ) {
+            result.add("Crime")
+        }
+
+        if (containsAnyKeyword(
+                textBlob,
+                listOf(
+                    "drama", "dramatic", "biographical", "biography", "biopic", "emotional",
+                    "family tragedy", "grief", "marriage", "coming-of-age", "historical drama",
+                    "courtroom", "period piece", "melodrama"
+                )
+            )
+        ) {
+            result.add("Drama")
+        }
+
+        if (contentType.equals("Anime", ignoreCase = true)) {
+            result.add("Anime")
+        } else if (contentType.equals("Documentary", ignoreCase = true)) {
+            result.add("Documentary")
+        }
+
+        // Preserve any non-placeholder custom genres the item already had
+        for (raw in existingGenres) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotBlank() && trimmed.lowercase() !in placeholderTags) {
+                if (!(isLegacyPlaceholderOnly && trimmed.equals("Drama", ignoreCase = true) && result.isNotEmpty() && "Drama" !in knownTitleGenres)) {
+                    if (result.none { it.equals(trimmed, ignoreCase = true) }) {
+                        result.add(trimmed)
+                    }
+                }
+            }
+        }
+
+        if (result.isEmpty()) {
+            // Sensible fallback only if no specific genre was resolved
+            result.add("Drama")
+        }
+
+        return result.toList()
+    }
+
+    private fun containsAnyKeyword(text: String, keywords: List<String>): Boolean {
+        if (text.isBlank()) return false
+        return keywords.any { kw ->
+            if (kw.length <= 4) {
+                Regex("""\b${Regex.escape(kw)}\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)
+            } else {
+                text.contains(kw, ignoreCase = true)
+            }
+        }
+    }
+
+    private fun expandRawGenreTag(raw: String): List<String> {
+        val clean = raw.trim()
+        if (clean.isBlank()) return emptyList()
+        val lower = clean.lowercase()
+        val expanded = linkedSetOf<String>()
+
+        // Split on commas, slashes, ampersands, or hyphens when composite (except Sci-Fi / Rom-Com)
+        val tokens = lower.split(Regex("""[,/&|]+""")).map { it.trim() }.filter { it.isNotBlank() } + listOf(lower)
+        for (token in tokens) {
+            when {
+                token == "sci-fi" || token == "scifi" || token.contains("science fiction") || token.contains("sci-fi") -> expanded.add("Sci-Fi")
+                token.contains("comedy") || token.contains("rom-com") || token.contains("sitcom") ||
+                    token.contains("satire") || token.contains("parody") || token.contains("humor") ||
+                    token.contains("humour") || token.contains("slapstick") || token.contains("stand-up") -> expanded.add("Comedy")
+                token.contains("action") || token.contains("martial arts") || token.contains("superhero") -> expanded.add("Action")
+                token.contains("thriller") || token.contains("suspense") || token.contains("psychological") ||
+                    token.contains("horror") || token.contains("slasher") -> expanded.add("Thriller")
+                token.contains("mystery") || token.contains("whodunit") || token.contains("detective") -> expanded.add("Mystery")
+                token.contains("adventure") || token.contains("fantasy") || token.contains("quest") ||
+                    token == "family" || token.contains("kids & family") -> expanded.add("Adventure")
+                token.contains("crime") || token.contains("gangster") || token.contains("heist") ||
+                    token.contains("noir") || token.contains("mafia") || token.contains("police") -> expanded.add("Crime")
+                token.contains("drama") || token.contains("biography") || token.contains("biopic") ||
+                    token.contains("history") || token.contains("historical") || token.contains("romance") -> expanded.add("Drama")
+                token.contains("documentary") || token.contains("docuseries") -> expanded.add("Documentary")
+                token.contains("anime") || token.contains("animation") -> expanded.add("Anime")
+            }
+        }
+        return expanded.toList()
+    }
+
+    private fun lookupKnownTitleGenres(titleLower: String): List<String> {
+        val t = titleLower.trim()
+        if (t.isBlank()) return emptyList()
+        val matched = linkedSetOf<String>()
+
+        // Exact & prefix franchise matches for Comedy (explicitly including Ted, Ted 2, and major global/Indian comedies)
+        val comedyExactOrPrefixes = setOf(
+            "ted", "ted 2", "the hangover", "the hangover part ii", "the hangover part iii",
+            "superbad", "step brothers", "21 jump street", "22 jump street", "deadpool",
+            "deadpool 2", "deadpool & wolverine", "free guy", "the nice guys", "tropic thunder",
+            "anchorman", "dumb and dumber", "the mask", "liar liar", "bruce almighty", "ace ventura",
+            "rush hour", "rush hour 2", "rush hour 3", "central intelligence", "red notice",
+            "jumanji", "we're the millers", "horrible bosses", "horrible bosses 2", "game night",
+            "booksmart", "mean girls", "clueless", "pitch perfect", "bridesmaids", "borat",
+            "the dictator", "zombieland", "shaun of the dead", "hot fuzz", "the world's end",
+            "scott pilgrim vs. the world", "knives out", "glass onion", "the wolf of wall street",
+            "once upon a time in hollywood", "once upon a time... in hollywood", "the big short",
+            "bullet train", "everything everywhere all at once", "the menu", "poor things",
+            "jojo rabbit", "the grand budapest hotel", "in bruges", "the banshees of inisherin",
+            "snatch", "lock, stock and two smoking barrels", "the gentlemen", "kingsman",
+            "kick-ass", "guardians of the galaxy", "thor: ragnarok", "thor: love and thunder",
+            "shazam!", "shazam", "back to the future", "ghostbusters", "men in black",
+            "home alone", "home alone 2", "barbie", "the intern", "chef", "crazy rich asians",
+            "palm springs", "the fall guy", "bad boys", "beverly hills cop", "pineapple express",
+            "this is the end", "neighbors", "wedding crashers", "old school", "elf", "zoolander",
+            "dodgeball", "school of rock", "kung fu hustle", "shaolin soccer", "mr. bean",
+            "johnny english", "pink panther", "monty python", "the truman show", "forrest gump",
+            "3 idiots", "pk", "munna bhai m.b.b.s.", "lage raho munna bhai", "hera pheri",
+            "phir hera pheri", "bhool bhulaiyaa", "bhool bhulaiyaa 2", "bhool bhulaiyaa 3",
+            "stree", "stree 2", "chhichhore", "zindagi na milegi dobara", "dil chahta hai",
+            "andaz apna apna", "golmaal", "welcome", "dhamaal", "badhaai ho", "bareilly ki barfi",
+            "dream girl", "fukrey", "madgaon express", "crew", "laapataa ladies", "andhadhun",
+            "panchayat", "gullak", "the office", "friends", "brooklyn nine-nine",
+            "parks and recreation", "modern family", "seinfeld", "how i met your mother",
+            "the big bang theory", "young sheldon", "silicon valley", "ted lasso", "the bear",
+            "fleabag", "schitt's creek", "rick and morty", "family guy", "south park",
+            "the simpsons", "bojack horseman", "arrested development", "community", "curb your enthusiasm",
+            "only murders in the building", "peacemaker", "the boys", "farzi"
+        )
+        if (t in comedyExactOrPrefixes ||
+            t.startsWith("ted ") || t.startsWith("the hangover") || t.startsWith("deadpool") ||
+            t.startsWith("jump street") || t.startsWith("rush hour") || t.startsWith("jumanji") ||
+            t.startsWith("home alone") || t.startsWith("guardians of the galaxy") ||
+            t.startsWith("men in black") || t.startsWith("ghostbusters") || t.startsWith("bad boys") ||
+            t.startsWith("american pie") || t.startsWith("scary movie") || t.startsWith("austin powers") ||
+            t.startsWith("hera pheri") || t.startsWith("golmaal") || t.startsWith("dhamaal") ||
+            t.startsWith("housefull") || t.startsWith("munna bhai") || t.startsWith("bhool bhulaiyaa") ||
+            t.startsWith("stree") || t.startsWith("welcome") || t.startsWith("fukrey")
+        ) {
+            matched.add("Comedy")
+        }
+
+        // Sci-Fi
+        val sciFiTitles = setOf(
+            "interstellar", "inception", "the matrix", "matrix", "dune", "dune: part one",
+            "dune: part two", "blade runner", "blade runner 2049", "arrival", "ex machina",
+            "tenet", "primer", "coherence", "predestination", "looper", "edge of tomorrow",
+            "minority report", "avatar", "avatar: the way of water", "alien", "aliens",
+            "alien: romulus", "predator", "prey", "the terminator", "terminator 2",
+            "district 9", "eternal sunshine of the spotless mind", "her", "nope", "annihilation",
+            "the martian", "gravity", "children of men", "donnie darko", "back to the future",
+            "everything everywhere all at once", "guardians of the galaxy", "avengers: endgame",
+            "avengers: infinity war", "iron man", "men in black", "jurassic park", "jurassic world",
+            "2001: a space odyssey", "stalker", "solaris", "akira", "ghost in the shell",
+            "wall-e", "wall·e", "the prestige", "snowpiercer", "mad max: fury road", "furiosa",
+            "kalki 2898 ad", "pk", "koi... mil gaya", "krrish", "ra.one", "robot", "enthiran",
+            "dark", "black mirror", "severance", "stranger things", "the boys", "fallout",
+            "silo", "foundation", "westworld", "3 body problem", "rick and morty", "steins;gate",
+            "cyberpunk: edgerunners", "neon genesis evangelion", "cowboy bebop", "arcane"
+        )
+        if (t in sciFiTitles ||
+            t.startsWith("dune") || t.startsWith("blade runner") || t.startsWith("the matrix") ||
+            t.startsWith("star wars") || t.startsWith("star trek") || t.startsWith("avatar") ||
+            t.startsWith("alien") || t.startsWith("terminator") || t.startsWith("jurassic") ||
+            t.startsWith("planet of the apes") || t.startsWith("transformers") ||
+            t.startsWith("guardians of the galaxy") || t.startsWith("back to the future") ||
+            t.startsWith("hunger games") || t.startsWith("the hunger games") || t.startsWith("divergent") ||
+            t.startsWith("maze runner") || t.startsWith("tron") || t.startsWith("pacific rim") ||
+            t.startsWith("godzilla") || t.startsWith("kalki")
+        ) {
+            matched.add("Sci-Fi")
+        }
+
+        // Action
+        val actionTitles = setOf(
+            "the dark knight", "the dark knight rises", "batman begins", "the batman", "batman",
+            "inception", "tenet", "the matrix", "mad max: fury road", "furiosa", "gladiator",
+            "gladiator ii", "top gun: maverick", "top gun", "john wick", "die hard", "the raid",
+            "extraction", "extraction 2", "kill bill", "logan", "deadpool", "deadpool 2",
+            "deadpool & wolverine", "free guy", "bullet train", "everything everywhere all at once",
+            "avengers: endgame", "avengers: infinity war", "the avengers", "iron man",
+            "captain america: the winter soldier", "captain america: civil war", "thor: ragnarok",
+            "black panther", "spider-man: no way home", "spider-man: into the spider-verse",
+            "spider-man: across the spider-verse", "skyfall", "casino royale", "no time to die",
+            "edge of tomorrow", "looper", "minority report", "terminator 2", "aliens", "prey",
+            "the gentlemen", "kingsman", "rush hour", "rush hour 2", "21 jump street", "22 jump street",
+            "bad boys", "the fall guy", "dunkirk", "1917", "saving private ryan", "inglourious basterds",
+            "django unchained", "rrr", "baahubali", "k.g.f", "kgf", "jawan", "pathaan", "war",
+            "vikram", "leo", "kaithi", "salaar", "kalki 2898 ad", "animal", "pushpa", "uri",
+            "shershaah", "gadar", "singham", "dhoom", "don", "kill", "the family man",
+            "mirzapur", "sacred games", "the boys", "reacher", "jack ryan", "daredevil",
+            "the punisher", "peacemaker", "stranger things", "game of thrones", "house of the dragon",
+            "shogun", "the mandalorian", "the witcher", "last of us", "the last of us", "fallout",
+            "arcane", "attack on titan", "demon slayer", "jujutsu kaisen", "one piece", "naruto",
+            "bleach", "solo leveling", "chainsaw man", "dragon ball", "hunter x hunter",
+            "fullmetal alchemist", "vinland saga", "cyberpunk: edgerunners", "cowboy bebop"
+        )
+        if (t in actionTitles ||
+            t.startsWith("john wick") || t.startsWith("mission: impossible") || t.startsWith("mission impossible") ||
+            t.startsWith("fast & furious") || t.startsWith("fast and furious") || t.startsWith("f9") ||
+            t.startsWith("the bourne") || t.startsWith("bourne") || t.startsWith("james bond") ||
+            t.startsWith("mad max") || t.startsWith("the dark knight") || t.startsWith("batman") ||
+            t.startsWith("spider-man") || t.startsWith("avengers") || t.startsWith("captain america") ||
+            t.startsWith("iron man") || t.startsWith("thor") || t.startsWith("deadpool") ||
+            t.startsWith("guardians of the galaxy") || t.startsWith("x-men") || t.startsWith("transformers") ||
+            t.startsWith("expendables") || t.startsWith("equalizer") || t.startsWith("the equalizer") ||
+            t.startsWith("taken") || t.startsWith("die hard") || t.startsWith("rambo") ||
+            t.startsWith("terminator") || t.startsWith("kill bill") || t.startsWith("kingsman") ||
+            t.startsWith("rush hour") || t.startsWith("bad boys") || t.startsWith("matrix") ||
+            t.startsWith("the matrix") || t.startsWith("baahubali") || t.startsWith("kgf") ||
+            t.startsWith("k.g.f") || t.startsWith("pushpa") || t.startsWith("dhoom") ||
+            t.startsWith("singham") || t.startsWith("tiger") || t.startsWith("the family man")
+        ) {
+            matched.add("Action")
+        }
+
+        // Thriller
+        val thrillerTitles = setOf(
+            "se7en", "seven", "zodiac", "gone girl", "shutter island", "prisoners", "nightcrawler",
+            "the silence of the lambs", "parasite", "oldboy", "memories of murder",
+            "no country for old men", "sicario", "get out", "us", "nope", "a quiet place",
+            "split", "glass", "unbreakable", "black swan", "whiplash", "joker", "american psycho",
+            "fight club", "memento", "the prestige", "inception", "tenet", "primer", "coherence",
+            "predestination", "the sixth sense", "the others", "the game", "identity",
+            "mulholland drive", "donnie darko", "ex machina", "annihilation", "children of men",
+            "the departed", "heat", "collateral", "drive", "uncut gems", "good time",
+            "the menu", "saltburn", "oppneheimer", "oppenheimer", "conclave", "anatomie d'une chute",
+            "anatomy of a fall", "andhadhun", "drishyam", "drishyam 2", "tumbbad", "kahaani",
+            "ratsasan", "maharaja", "ugly", "talvar", "special 26", "a wednesday", "baby",
+            "raazi", "badla", "it", "the conjuring", "hereditary", "midsommar", "the shining",
+            "breaking bad", "better call saul", "mindhunter", "true detective", "fargo",
+            "ozark", "narcos", "peaky blinders", "sherlock", "black mirror", "dark", "severance",
+            "stranger things", "squid game", "money heist", "you", "dexter", "hannibal",
+            "mr. robot", "the night agent", "bodyguard", "sacred games", "mirzapur", "paatal lok",
+            "the family man", "farzi", "asur", "delhi crime", "kohrra", "death note", "monster",
+            "attack on titan", "steins;gate", "promised neverland", "parasyte"
+        )
+        if (t in thrillerTitles ||
+            t.startsWith("drishyam") || t.startsWith("saw") || t.startsWith("final destination") ||
+            t.startsWith("scream") || t.startsWith("a quiet place") || t.startsWith("the conjuring") ||
+            t.startsWith("insidious") || t.startsWith("john wick") || t.startsWith("mission: impossible") ||
+            t.startsWith("the bourne") || t.startsWith("sicario")
+        ) {
+            matched.add("Thriller")
+        }
+
+        // Mystery
+        val mysteryTitles = setOf(
+            "knives out", "glass onion", "shutter island", "se7en", "seven", "zodiac",
+            "gone girl", "prisoners", "memento", "the prestige", "the usual suspects",
+            "arrival", "coherence", "predestination", "primer", "donnie darko",
+            "mulholland drive", "the sixth sense", "the others", "identity", "get out", "us", "nope",
+            "blade runner 2049", "the batman", "memories of murder", "oldboy", "burning",
+            "anatomy of a fall", "murder on the orient express", "death on the nile",
+            "a haunting in venice", "the girl with the dragon tattoo", "mystic river",
+            "chinatown", "rear window", "vertigo", "psycho", "l.a. confidential",
+            "andhadhun", "drishyam", "drishyam 2", "kahaani", "talaash", "badla", "talvar",
+            "ratsasan", "maharaja", "dark", "true detective", "sherlock", "mindhunter",
+            "severance", "stranger things", "twin peaks", "lost", "westworld", "silo",
+            "3 body problem", "only murders in the building", "wednesday", "asur", "kohrra",
+            "death note", "monster", "attack on titan", "steins;gate", "erased"
+        )
+        if (t in mysteryTitles ||
+            t.startsWith("knives out") || t.startsWith("glass onion") || t.startsWith("sherlock") ||
+            t.startsWith("enola holmes") || t.startsWith("drishyam") || t.startsWith("scooby")
+        ) {
+            matched.add("Mystery")
+        }
+
+        // Adventure
+        val adventureTitles = setOf(
+            "interstellar", "dune", "dune: part one", "dune: part two", "avatar",
+            "avatar: the way of water", "mad max: fury road", "furiosa", "gladiator",
+            "the revenant", "life of pi", "cast away", "into the wild", "the martian",
+            "back to the future", "jurassic park", "jurassic world", "jumanji", "barbie",
+            "everything everywhere all at once", "guardians of the galaxy", "avengers: endgame",
+            "avengers: infinity war", "spider-man: into the spider-verse",
+            "spider-man: across the spider-verse", "the secret life of walter mitty",
+            "the grand budapest hotel", "up", "coco", "wall-e", "wall·e", "finding nemo",
+            "toy story", "the lion king", "inside out", "inside out 2", "moana", "zootopia",
+            "how to train your dragon", "shrek", "puss in boots: the last wish",
+            "spirited away", "princess mononoke", "howl's moving castle", "your name", "suzume",
+            "rrr", "baahubali", "brahmastra", "kalki 2898 ad", "zindagi na milegi dobara",
+            "dil chahta hai", "yeh jawaani hai deewani", "game of thrones", "house of the dragon",
+            "stranger things", "the last of us", "the mandalorian", "the witcher", "fallout",
+            "one piece", "hunter x hunter", "naruto", "demon slayer",
+            "fullmetal alchemist", "attack on titan", "dragon ball", "frieren", "vinland saga",
+            "arcane", "avatar: the last airbender"
+        )
+        if (t in adventureTitles ||
+            t.startsWith("the lord of the rings") || t.startsWith("lord of the rings") ||
+            t.startsWith("the hobbit") || t.startsWith("harry potter") || t.startsWith("fantastic beasts") ||
+            t.startsWith("pirates of the caribbean") || t.startsWith("indiana jones") ||
+            t.startsWith("star wars") || t.startsWith("jurassic") || t.startsWith("jumanji") ||
+            t.startsWith("avatar") || t.startsWith("dune") || t.startsWith("chronicles of narnia") ||
+            t.startsWith("narnia") || t.startsWith("percy jackson") || t.startsWith("national treasure") ||
+            t.startsWith("the mummy") || t.startsWith("uncharted") || t.startsWith("tomb raider") ||
+            t.startsWith("spider-verse") || t.startsWith("guardians of the galaxy") ||
+            t.startsWith("toy story") || t.startsWith("shrek") || t.startsWith("how to train your dragon") ||
+            t.startsWith("ice age") || t.startsWith("kung fu panda") || t.startsWith("despicable me") ||
+            t.startsWith("minions") || t.startsWith("cars") || t.startsWith("baahubali")
+        ) {
+            matched.add("Adventure")
+        }
+
+        // Crime
+        val crimeTitles = setOf(
+            "the godfather", "the godfather part ii", "goodfellas", "casino", "scarface",
+            "pulp fiction", "reservoir dogs", "the dark knight", "the batman", "joker",
+            "american psycho", "se7en", "seven", "zodiac", "prisoners", "nightcrawler",
+            "the silence of the lambs", "memories of murder", "no country for old men", "sicario",
+            "heat", "the departed", "the usual suspects", "catch me if you can", "the wolf of wall street",
+            "the big short", "ocean's eleven", "ocean's twelve", "ocean's thirteen", "baby driver",
+            "drive", "collateral", "city of god", "l.a. confidential", "fargo", "the irishman",
+            "once upon a time in america", "snatch", "lock, stock and two smoking barrels",
+            "the gentlemen", "in bruges", "knives out", "glass onion", "the nice guys",
+            "leon: the professional", "léon: the professional", "training day", "end of watch",
+            "hell or high water", "wind river", "uncut gems", "good time", "killers of the flower moon",
+            "anatomy of a fall", "gangs of wasseypur", "satya", "company", "vastav", "sarkar",
+            "don", "agnyaathavaasi", "vikram", "kaithi", "leo", "animal", "kgf", "k.g.f",
+            "pushpa", "andhadhun", "drishyam", "drishyam 2", "special 26", "talvar", "ugly",
+            "maharaja", "ratsasan", "breaking bad", "better call saul", "peaky blinders",
+            "the sopranos", "the wire", "narcos", "ozark", "mindhunter", "true detective",
+            "sherlock", "money heist", "lupin", "dexter", "barry", "mr. robot",
+            "sacred games", "mirzapur", "paatal lok", "farzi", "scam 1992", "delhi crime",
+            "guns & gulaabs", "kohrra", "asur", "death note", "monster", "psycho-pass"
+        )
+        if (t in crimeTitles ||
+            t.startsWith("the godfather") || t.startsWith("ocean's") || t.startsWith("john wick") ||
+            t.startsWith("gangs of wasseypur") || t.startsWith("drishyam") || t.startsWith("mirzapur") ||
+            t.startsWith("sacred games") || t.startsWith("scam ") || t.startsWith("don ")
+        ) {
+            matched.add("Crime")
+        }
+
+        // Drama
+        val dramaTitles = setOf(
+            "the shawshank redemption", "forrest gump", "schindler's list", "12 angry men",
+            "the godfather", "the godfather part ii", "the dark knight", "fight club",
+            "interstellar", "oppenheimer", "goodfellas", "pulp fiction", "whiplash",
+            "parasite", "the prestige", "the green mile", "good will hunting", "dead poets society",
+            "the truman show", "the social network", "there will be blood", "no country for old men",
+            "gladiator", "saving private ryan", "dunkirk", "1917", "inglourious basterds",
+            "django unchained", "once upon a time in hollywood", "the wolf of wall street",
+            "the big short", "catch me if you can", "the departed", "american psycho", "joker",
+            "black swan", "requiem for a dream", "eternal sunshine of the spotless mind", "her",
+            "arrival", "blade runner 2049", "prisoners", "gone girl", "zodiac", "se7en",
+            "nightcrawler", "drive", "la la land", "titanic", "the notebook", "before sunrise",
+            "before sunset", "past lives", "marriage story", "manchester by the sea", "moonlight",
+            "the father", "the whale", "poor things", "the holdovers",
+            "anatomy of a fall", "the zone of interest", "killers of the flower moon", "tar",
+            "everything everywhere all at once", "the banshees of inisherin", "in bruges",
+            "jojo rabbit", "little women", "lady bird", "the grand budapest hotel",
+            "the curious case of benjamin button", "cast away", "the revenant", "life of pi",
+            "into the wild", "ford v ferrari", "rush", "moneyball", "spotlight", "the pianist",
+            "a beautiful mind", "american beauty", "gran torino", "million dollar baby",
+            "the pursuit of happyness", "slumdog millionaire", "3 idiots", "dangal", "lagaan",
+            "taare zameen par", "swades", "chak de! india", "rang de basanti", "gully boy",
+            "barfi!", "queen", "pink", "article 15", "masaan", "udaan", "lunchbox", "the lunchbox",
+            "piku", "dear zindagi", "tamasha", "rockstar", "haider", "maqbool", "omkara",
+            "gangs of wasseypur", "tumbbad", "drishyam", "12th fail", "laapataa ladies",
+            "chhichhore", "zindagi na milegi dobara", "dil chahta hai", "kabhi khushi kabhie gham",
+            "kal ho naa ho", "veer-zaara", "devdas", "bajrangi bhaijaan", "sultan", "shershaah",
+            "uri", "sardar udham", "sam bahadur", "animal", "kabir singh", "jersey", "sita ramam",
+            "jai bhim", "soorarai pottru", "kantaa", "kantara", "maharaja", "breaking bad",
+            "better call saul", "the sopranos", "the wire", "succession", "chernobyl",
+            "band of brothers", "the crown", "the last of us", "game of thrones",
+            "house of the dragon", "shogun", "peaky blinders", "stranger things", "dark",
+            "severance", "black mirror", "mindhunter", "true detective", "fargo", "ozark",
+            "narcos", "the bear", "beef", "normal people", "euphoria", "queen's gambit",
+            "the queen's gambit", "when they see us", "mr. robot", "mad men", "this is us",
+            "panchayat", "gullak", "kota factory", "aspirants", "scam 1992", "sacred games",
+            "mirzapur", "paatal lok", "the family man", "farzi", "made in heaven", "delhi crime",
+            "rocket boys", "jubilee", "kohrra", "railway men", "the railway men",
+            "your name", "a silent voice", "grave of the fireflies", "spirited away",
+            "violet evergarden", "monster", "vinland saga", "attack on titan", "arcane"
+        )
+        if (t in dramaTitles) {
+            matched.add("Drama")
+        }
+
+        return matched.toList()
+    }
+
+    fun matchesGenre(movie: MovieItem, targetGenre: String): Boolean {
+        if (targetGenre.isBlank() || targetGenre.equals("All", ignoreCase = true)) return true
+        val targetClean = targetGenre.trim()
+
+        // 1. Direct match against movie.genres
+        if (movie.genres.any { it.equals(targetClean, ignoreCase = true) }) {
+            // Guard against false-positive legacy ["Cinema", "Drama"] placeholder when filtering by "Drama"
+            if (targetClean.equals("Drama", ignoreCase = true)) {
+                val canonical = resolveCanonicalGenres(
+                    title = movie.title,
+                    existingGenres = movie.genres,
+                    synopsis = movie.synopsis,
+                    director = movie.director,
+                    mainCast = movie.mainCast,
+                    contentType = movie.contentType
+                )
+                return canonical.any { it.equals("Drama", ignoreCase = true) }
+            }
+            return true
+        }
+
+        // 2. Match against resolved canonical genres (handles Ted, Ted 2, composite iTunes genres, synopsis keywords, etc.)
+        val canonicalGenres = resolveCanonicalGenres(
+            title = movie.title,
+            existingGenres = movie.genres,
+            synopsis = movie.synopsis,
+            director = movie.director,
+            mainCast = movie.mainCast,
+            contentType = movie.contentType
+        )
+        return canonicalGenres.any { it.equals(targetClean, ignoreCase = true) }
+    }
+
     fun filterAndSortMovies(
         movies: List<MovieItem>,
         criteria: MovieFilterCriteria,
@@ -885,27 +1415,44 @@ class Phase6Engine(
         val queryTrimmed = searchQuery.trim().lowercase()
 
         val filtered = movies.filter { movie ->
+            val canonicalGenres = resolveCanonicalGenres(
+                title = movie.title,
+                existingGenres = movie.genres,
+                synopsis = movie.synopsis,
+                director = movie.director,
+                mainCast = movie.mainCast,
+                contentType = movie.contentType
+            )
+
             val matchesQuery = queryTrimmed.isEmpty() ||
                 movie.title.lowercase().contains(queryTrimmed) ||
                 movie.director.lowercase().contains(queryTrimmed) ||
                 movie.releaseYear.toString().contains(queryTrimmed) ||
-                movie.genres.any { it.lowercase().contains(queryTrimmed) }
+                movie.genres.any { it.lowercase().contains(queryTrimmed) } ||
+                canonicalGenres.any { it.lowercase().contains(queryTrimmed) }
 
-            val matchesStatus = criteria.libraryStatus == "All" ||
-                movie.userStatus.equals(criteria.libraryStatus, ignoreCase = true) ||
-                (criteria.libraryStatus == "Watchlist" && movie.userStatus.isBlank())
+            val matchesStatus = when {
+                criteria.libraryStatus.equals("All", ignoreCase = true) -> true
+                criteria.libraryStatus.equals("Rewatched", ignoreCase = true) ->
+                    movie.userStatus.equals("Watched", ignoreCase = true) && movie.rewatchCount >= 2
+                else ->
+                    movie.userStatus.equals(criteria.libraryStatus, ignoreCase = true) ||
+                        (criteria.libraryStatus == "Watchlist" && movie.userStatus.isBlank())
+            }
 
             val matchesType = criteria.contentType == "All" ||
                 movie.contentType.equals(criteria.contentType, ignoreCase = true)
 
             val matchesGenre = criteria.genre == "All" ||
-                movie.genres.any { it.equals(criteria.genre, ignoreCase = true) }
+                matchesGenre(movie, criteria.genre)
 
             val matchesLanguage = criteria.language == "All" ||
-                movie.language.equals(criteria.language, ignoreCase = true)
+                movie.language.equals(criteria.language, ignoreCase = true) ||
+                (movie.language.equals("Multi-Audio", ignoreCase = true) && criteria.language.equals("English", ignoreCase = true))
 
             val matchesCountry = criteria.country == "All" ||
-                movie.country.equals(criteria.country, ignoreCase = true)
+                movie.country.equals(criteria.country, ignoreCase = true) ||
+                (movie.country.equals("Global", ignoreCase = true) && criteria.country.equals("USA", ignoreCase = true))
 
             val matchesYear = movie.releaseYear in criteria.minYear..criteria.maxYear
 
@@ -934,11 +1481,13 @@ class Phase6Engine(
         }
 
         return when (criteria.sortBy) {
-            "Release Year" -> filtered.sortedByDescending { it.releaseYear }
-            "Personal Rating" -> filtered.sortedByDescending { if (it.userStatus == "Watched") it.userRating else -1 }
+            "Custom Order", "Manual" -> filtered
+            "Release Year", "Year" -> filtered.sortedByDescending { it.releaseYear }
+            "Personal Rating", "My Rating" -> filtered.sortedByDescending { if (it.userStatus == "Watched") it.userRating else -1 }
             "External Rating" -> filtered.sortedByDescending { it.publicRating }
             "Runtime" -> filtered.sortedBy { if (it.runtimeMinutes > 0) it.runtimeMinutes else 999 }
             else -> filtered.sortedBy { it.title.lowercase() }
         }
     }
 }
+

@@ -1,6 +1,12 @@
 package com.example.ui.diary
 
+import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,12 +15,16 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
@@ -31,9 +41,11 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -52,6 +64,12 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.GlassIconButton
 import com.example.ui.components.GlassPillButton
 import com.example.ui.components.MoviePosterImage
+import com.example.ui.components.RewatchSymbolCounterButton
+import com.example.ui.components.holdToReorderItem
+import com.example.ui.library.LibraryCompactRowCard
+import com.example.ui.library.LibraryIconGridCard
+import com.example.ui.library.LibraryItemCard
+import com.example.ui.library.LibraryViewMode
 import com.example.ui.theme.DeepBlack
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.FrostWhite
@@ -79,16 +97,30 @@ fun DiaryScreen(
     onDeleteEntry: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val repository = remember { CineverseRepository(context) }
+    val haptic = LocalHapticFeedback.current
+    val repository = remember { CineverseRepository.getInstance(context) }
+    val prefs = remember(context) { context.getSharedPreferences("cineverse_vault", Context.MODE_PRIVATE) }
     val coroutineScope = rememberCoroutineScope()
     val refreshVersion by repository.refreshVersion.collectAsStateWithLifecycle()
     val playlists by repository.playlists.collectAsStateWithLifecycle()
     var isRefreshing by remember { mutableStateOf(false) }
 
+    // Persistent 6-mode View Mode for Movie Diary & Playlists
+    var currentViewMode by remember {
+        mutableStateOf(
+            LibraryViewMode.fromName(
+                prefs.getString("diary_view_mode", LibraryViewMode.DETAIL.name),
+                LibraryViewMode.DETAIL
+            )
+        )
+    }
+    var showViewModeBar by remember { mutableStateOf(false) }
+
     // Mode toggle: "diary", "playlists", "wrapped", "map"
     var activeMode by remember { mutableStateOf("diary") }
     var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var playlistToRename by remember { mutableStateOf<MoviePlaylist?>(null) }
     var playlistToDelete by remember { mutableStateOf<MoviePlaylist?>(null) }
 
     var wrappedPeriod by remember { mutableStateOf("All Time") }
@@ -130,7 +162,7 @@ fun DiaryScreen(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Title Header + Action Button
+        // Title Header + View Mode Switcher + Action Button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -155,10 +187,10 @@ fun DiaryScreen(
                 )
                 Text(
                     text = when (activeMode) {
-                        "playlists" -> "${playlists.size} custom genre folders & playlists"
+                        "playlists" -> "${playlists.size} custom genre folders • ${currentViewMode.label}"
                         "wrapped" -> "Personal viewing recap & Gemini insights"
                         "map" -> "Interactive Spider Web & Movie Matrix"
-                        else -> "${diaryEntries.size} entries in your personal timeline"
+                        else -> "${diaryEntries.size} entries in timeline • ${currentViewMode.label}"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = SteelBlue,
@@ -167,23 +199,70 @@ fun DiaryScreen(
                 )
             }
 
-            when (activeMode) {
-                "diary" -> {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (activeMode == "diary" || activeMode == "playlists") {
                     GlassIconButton(
-                        icon = Icons.Default.Add,
-                        contentDescription = "New Diary Entry",
+                        icon = currentViewMode.icon,
+                        contentDescription = "Change View Mode (${currentViewMode.label})",
                         size = 44.dp,
-                        onClick = { showNewEntryDialog = true },
-                        modifier = Modifier.testTag("new_diary_entry_btn")
+                        tint = if (showViewModeBar || currentViewMode != LibraryViewMode.DETAIL) ElectricCyan else FrostWhite,
+                        onClick = { showViewModeBar = !showViewModeBar },
+                        modifier = Modifier.testTag("toggle_diary_view_mode_btn")
                     )
                 }
-                "playlists" -> {
-                    GlassIconButton(
-                        icon = Icons.Default.CreateNewFolder,
-                        contentDescription = "New Playlist Folder",
-                        size = 44.dp,
-                        onClick = { showCreatePlaylistDialog = true },
-                        modifier = Modifier.testTag("new_playlist_folder_btn")
+
+                when (activeMode) {
+                    "diary" -> {
+                        GlassIconButton(
+                            icon = Icons.Default.Add,
+                            contentDescription = "New Diary Entry",
+                            size = 44.dp,
+                            onClick = { showNewEntryDialog = true },
+                            modifier = Modifier.testTag("new_diary_entry_btn")
+                        )
+                    }
+                    "playlists" -> {
+                        GlassIconButton(
+                            icon = Icons.Default.CreateNewFolder,
+                            contentDescription = "New Playlist Folder",
+                            size = 44.dp,
+                            onClick = { showCreatePlaylistDialog = true },
+                            modifier = Modifier.testTag("new_playlist_folder_btn")
+                        )
+                    }
+                }
+            }
+        }
+
+        // Persistent 6-Mode View Switcher Bar for Movie Diary & Playlists
+        AnimatedVisibility(
+            visible = showViewModeBar && (activeMode == "diary" || activeMode == "playlists"),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .testTag("diary_view_mode_bar"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LibraryViewMode.entries.forEach { mode ->
+                    GlassPillButton(
+                        text = mode.label,
+                        icon = mode.icon,
+                        compact = true,
+                        isActive = currentViewMode == mode,
+                        onClick = {
+                            currentViewMode = mode
+                            prefs.edit().putString("diary_view_mode", mode.name).apply()
+                        },
+                        modifier = Modifier.testTag("diary_view_mode_${mode.name.lowercase()}")
                     )
                 }
             }
@@ -253,15 +332,28 @@ fun DiaryScreen(
                     PlaylistsFoldersView(
                         playlists = playlists,
                         userLibrary = userLibrary,
+                        currentViewMode = currentViewMode,
                         selectedPlaylistId = selectedPlaylistId,
                         onSelectPlaylist = { selectedPlaylistId = it },
                         onCreatePlaylistClick = { showCreatePlaylistDialog = true },
+                        onRenamePlaylistClick = { playlistToRename = it },
                         onDeletePlaylistClick = { playlistToDelete = it },
                         onRemoveMovieFromPlaylist = { plId, movieId ->
                             repository.removeMovieFromPlaylist(plId, movieId)
                         },
                         onToggleMovieInPlaylist = { plId, movie ->
                             repository.toggleMovieInPlaylist(plId, movie)
+                        },
+                        onUpdateStatus = { id, status -> repository.updateStatus(id, status) },
+                        onUpdateRating = { id, rating -> repository.updateRating(id, rating) },
+                        onLogRewatch = { movie, rating, notes, date ->
+                            repository.logRewatch(movie, rating, notes, date)
+                        },
+                        onAdjustRewatchCount = { movieId, delta ->
+                            repository.adjustRewatchCount(movieId, delta)
+                        },
+                        onReorderPlaylistMovies = { plId, anchorMovieId, selectedIds, stepDelta ->
+                            repository.movePlaylistMoviesByStep(plId, anchorMovieId, selectedIds, stepDelta)
                         },
                         onMovieClick = onMovieClick
                     )
@@ -302,7 +394,12 @@ fun DiaryScreen(
                             },
                             trailingIcon = {
                                 if (filterText.isNotEmpty()) {
-                                    IconButton(onClick = { filterText = "" }) {
+                                    IconButton(
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            filterText = ""
+                                        }
+                                    ) {
                                         Icon(Icons.Default.Close, contentDescription = "Clear", tint = SteelBlue)
                                     }
                                 }
@@ -364,27 +461,92 @@ fun DiaryScreen(
                                 }
                             }
                         } else {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = 110.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp)
-                            ) {
-                                items(filteredEntries, key = { it.id }) { entry ->
-                                    DiaryEntryCard(
-                                        entry = entry,
-                                        onClick = {
-                                            val matchedMovie = userLibrary.find {
-                                                it.id == entry.titleId || it.title.equals(entry.movieTitle, ignoreCase = true)
-                                            }
-                                            if (matchedMovie != null) {
-                                                onMovieClick(matchedMovie)
-                                            } else {
-                                                entryToEdit = entry
-                                            }
-                                        },
-                                        onEdit = { entryToEdit = entry },
-                                        onDelete = { entryToDelete = entry }
-                                    )
+                            fun handleEntryClick(entry: DiaryEntry) {
+                                val matchedMovie = userLibrary.find {
+                                    it.id == entry.titleId || it.title.equals(entry.movieTitle, ignoreCase = true)
+                                }
+                                if (matchedMovie != null) {
+                                    onMovieClick(matchedMovie)
+                                } else {
+                                    entryToEdit = entry
+                                }
+                            }
+
+                            val visibleEntryIds = remember(filteredEntries) { filteredEntries.map { it.id } }
+                            when (currentViewMode) {
+                                LibraryViewMode.DETAIL, LibraryViewMode.LIST -> {
+                                    val isCompactList = currentViewMode == LibraryViewMode.LIST
+                                    LazyColumn(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(bottom = 110.dp),
+                                        verticalArrangement = Arrangement.spacedBy(if (isCompactList) 8.dp else 14.dp)
+                                    ) {
+                                        items(filteredEntries, key = { it.id }, contentType = { currentViewMode.name }) { entry ->
+                                            DiaryEntryCard(
+                                                entry = entry,
+                                                isCompactList = isCompactList,
+                                                onClick = { handleEntryClick(entry) },
+                                                onEdit = { entryToEdit = entry },
+                                                onDelete = { entryToDelete = entry },
+                                                onReorderByStep = { stepDelta ->
+                                                    repository.moveDiaryEntryByStep(entry.id, stepDelta, visibleEntryIds)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                LibraryViewMode.COMPACT -> {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("diary_compact_list"),
+                                        contentPadding = PaddingValues(bottom = 110.dp),
+                                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        items(filteredEntries, key = { it.id }, contentType = { "DIARY_COMPACT_ROW" }) { entry ->
+                                            DiaryCompactRowCard(
+                                                entry = entry,
+                                                onClick = { handleEntryClick(entry) },
+                                                onEdit = { entryToEdit = entry },
+                                                onDelete = { entryToDelete = entry },
+                                                onReorderByStep = { stepDelta ->
+                                                    repository.moveDiaryEntryByStep(entry.id, stepDelta, visibleEntryIds)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                LibraryViewMode.LARGE_ICONS, LibraryViewMode.MEDIUM_ICONS, LibraryViewMode.SMALL_ICONS -> {
+                                    val columns = when (currentViewMode) {
+                                        LibraryViewMode.LARGE_ICONS -> 2
+                                        LibraryViewMode.MEDIUM_ICONS -> 3
+                                        LibraryViewMode.SMALL_ICONS -> 4
+                                        else -> 2
+                                    }
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(columns),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("diary_icon_grid_$columns"),
+                                        contentPadding = PaddingValues(bottom = 110.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        items(filteredEntries, key = { it.id }, contentType = { "DIARY_ICON_GRID_$columns" }) { entry ->
+                                            DiaryIconGridCard(
+                                                entry = entry,
+                                                columns = columns,
+                                                onClick = { handleEntryClick(entry) },
+                                                onEdit = { entryToEdit = entry },
+                                                onDelete = { entryToDelete = entry },
+                                                onReorderByStep = { stepDelta ->
+                                                    repository.moveDiaryEntryByStep(entry.id, stepDelta, visibleEntryIds)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -464,6 +626,76 @@ fun DiaryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCreatePlaylistDialog = false }) {
+                    Text("Cancel", color = FrostWhite)
+                }
+            }
+        )
+    }
+
+    if (playlistToRename != null) {
+        val targetPl = playlistToRename!!
+        var editedName by remember(targetPl.id) { mutableStateOf(targetPl.name) }
+        var editedDesc by remember(targetPl.id) { mutableStateOf(targetPl.description) }
+        AlertDialog(
+            onDismissRequest = { playlistToRename = null },
+            containerColor = MidnightNavy,
+            title = { Text("Rename Playlist Folder", color = FrostWhite) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Update the name or description for \"${targetPl.name}\".",
+                        color = SteelBlue,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = editedName,
+                        onValueChange = { editedName = it },
+                        placeholder = { Text("Playlist / Folder Name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diary_rename_playlist_name_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = SteelBlue,
+                            focusedTextColor = FrostWhite,
+                            unfocusedTextColor = FrostWhite
+                        )
+                    )
+                    OutlinedTextField(
+                        value = editedDesc,
+                        onValueChange = { editedDesc = it },
+                        placeholder = { Text("Custom genre description (optional)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diary_rename_playlist_desc_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = SteelBlue,
+                            focusedTextColor = FrostWhite,
+                            unfocusedTextColor = FrostWhite
+                        )
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (editedName.isNotBlank()) {
+                            repository.renamePlaylist(targetPl.id, editedName.trim(), editedDesc.trim())
+                            playlistToRename = null
+                        }
+                    },
+                    enabled = editedName.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan),
+                    modifier = Modifier.testTag("confirm_rename_playlist_btn")
+                ) {
+                    Text("Save Name", color = DeepBlack)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistToRename = null }) {
                     Text("Cancel", color = FrostWhite)
                 }
             }
@@ -567,18 +799,27 @@ fun DiaryScreen(
 fun PlaylistsFoldersView(
     playlists: List<MoviePlaylist>,
     userLibrary: List<MovieItem>,
+    currentViewMode: LibraryViewMode = LibraryViewMode.DETAIL,
     selectedPlaylistId: String?,
     onSelectPlaylist: (String?) -> Unit,
     onCreatePlaylistClick: () -> Unit,
+    onRenamePlaylistClick: (MoviePlaylist) -> Unit = {},
     onDeletePlaylistClick: (MoviePlaylist) -> Unit,
     onRemoveMovieFromPlaylist: (String, String) -> Unit,
     onToggleMovieInPlaylist: (String, MovieItem) -> Unit,
+    onUpdateStatus: (String, String) -> Unit = { _, _ -> },
+    onUpdateRating: (String, Int) -> Unit = { _, _ -> },
+    onLogRewatch: (MovieItem, Int, String, String) -> Unit = { _, _, _, _ -> },
+    onAdjustRewatchCount: (String, Int) -> Unit = { _, _ -> },
+    onReorderPlaylistMovies: (String, String, Set<String>, Int) -> Unit = { _, _, _, _ -> },
     onMovieClick: (MovieItem) -> Unit
 ) {
     val activePlaylist = remember(playlists, selectedPlaylistId) {
         playlists.find { it.id == selectedPlaylistId }
     }
     var showAddFromLibraryDialog by remember { mutableStateOf(false) }
+    var selectedForRemovalIds by remember(selectedPlaylistId) { mutableStateOf<Set<String>>(emptySet()) }
+    var activeDraggingAnchorId by remember(selectedPlaylistId) { mutableStateOf<String?>(null) }
 
     if (activePlaylist != null) {
         val folderMovies = remember(activePlaylist.movieIds, userLibrary) {
@@ -604,7 +845,7 @@ fun PlaylistsFoldersView(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         GlassIconButton(
-                            icon = Icons.Default.ArrowBack,
+                            icon = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back to Folders",
                             size = 38.dp,
                             onClick = { onSelectPlaylist(null) },
@@ -615,13 +856,16 @@ fun PlaylistsFoldersView(
                             Text(
                                 text = activePlaylist.name,
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = FrostWhite
+                                color = FrostWhite,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = if (activePlaylist.description.isNotBlank()) {
-                                    "${activePlaylist.description} • ${folderMovies.size} movie(s)"
+                                    "${activePlaylist.description} • ${folderMovies.size} movie(s) • ${currentViewMode.label}"
                                 } else {
-                                    "${folderMovies.size} movie(s) in this custom playlist"
+                                    "${folderMovies.size} movie(s) in playlist • ${currentViewMode.label}"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ElectricCyan
@@ -630,6 +874,14 @@ fun PlaylistsFoldersView(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassIconButton(
+                            icon = Icons.Default.Edit,
+                            contentDescription = "Rename Playlist Folder",
+                            size = 38.dp,
+                            tint = ElectricCyan,
+                            onClick = { onRenamePlaylistClick(activePlaylist) },
+                            modifier = Modifier.testTag("rename_active_playlist_btn")
+                        )
                         GlassIconButton(
                             icon = Icons.Default.Add,
                             contentDescription = "Add Movie from Library",
@@ -690,73 +942,146 @@ fun PlaylistsFoldersView(
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 110.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(folderMovies, key = { it.id }) { movie ->
-                        GlassCard(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("playlist_movie_card_${movie.id}"),
-                            cornerRadius = 18.dp,
-                            onClick = { onMovieClick(movie) }
+                fun removeMovieFromActivePlaylist(movie: MovieItem) {
+                    val safeId = movie.id.ifBlank { "title_${movie.title.hashCode()}" }
+                    onRemoveMovieFromPlaylist(activePlaylist.id, safeId)
+                    onRemoveMovieFromPlaylist(activePlaylist.id, movie.id)
+                }
+
+                fun handleGatherPlaylistSelected(anchorMovie: MovieItem) {
+                    if (selectedForRemovalIds.isNotEmpty()) {
+                        val nextSelected = selectedForRemovalIds + anchorMovie.id
+                        selectedForRemovalIds = nextSelected
+                        onReorderPlaylistMovies(activePlaylist.id, anchorMovie.id, nextSelected, 0)
+                    }
+                }
+
+                fun movePlaylistMovieByStep(movie: MovieItem, stepDelta: Int) {
+                    onReorderPlaylistMovies(activePlaylist.id, movie.id, selectedForRemovalIds, stepDelta)
+                }
+
+                when (currentViewMode) {
+                    LibraryViewMode.DETAIL, LibraryViewMode.LIST -> {
+                        val isCompactList = currentViewMode == LibraryViewMode.LIST
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (isCompactList) 8.dp else 10.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                MoviePosterImage(
-                                    posterUrl = movie.posterUrl,
-                                    title = movie.title,
-                                    signatureColorHex = movie.signatureColorHex,
-                                    modifier = Modifier
-                                        .width(56.dp)
-                                        .height(84.dp)
-                                        .clip(RoundedCornerShape(12.dp)),
-                                    contentScale = ContentScale.Crop,
-                                    releaseYear = movie.releaseYear,
-                                    movieId = movie.id
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = movie.title,
-                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = FrostWhite,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${movie.releaseYear} • ${movie.contentType} • ${movie.userStatus.ifBlank { "Watchlist" }}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = SteelBlue
-                                    )
-                                    if (movie.userRating > 0) {
-                                        Text(
-                                            text = "My Rating: ${movie.userRating}/10",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = ElectricCyan
-                                        )
-                                    }
-                                }
-                                IconButton(
-                                    onClick = {
-                                        val safeId = movie.id.ifBlank { "title_${movie.title.hashCode()}" }
-                                        onRemoveMovieFromPlaylist(activePlaylist.id, safeId)
-                                        onRemoveMovieFromPlaylist(activePlaylist.id, movie.id)
+                            items(folderMovies, key = { it.id }, contentType = { currentViewMode.name }) { movie ->
+                                val isChecked = movie.id in selectedForRemovalIds
+                                val effectiveSelectedCount = if (selectedForRemovalIds.isNotEmpty()) {
+                                    (selectedForRemovalIds + movie.id).size
+                                } else 1
+                                LibraryItemCard(
+                                    movie = movie,
+                                    isCompactList = isCompactList,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForRemovalIds = if (isChecked) selectedForRemovalIds - movie.id else selectedForRemovalIds + movie.id
                                     },
-                                    modifier = Modifier.testTag("remove_from_playlist_${movie.id}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "Remove from Folder",
-                                        tint = Color(0xFFFF5252)
-                                    )
-                                }
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = { onUpdateStatus(movie.id, "Watched") },
+                                    onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
+                                    onMoveDropped = { onUpdateStatus(movie.id, "Dropped") },
+                                    onRewatch = {
+                                        val r = if (movie.userRating > 0) movie.userRating else 8
+                                        onLogRewatch(movie, r, "Logged rewatch from playlist ${activePlaylist.name}", SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date()))
+                                    },
+                                    onAdjustRewatchCount = { delta -> onAdjustRewatchCount(movie.id, delta) },
+                                    onSliderRatingChange = { newRating -> onUpdateRating(movie.id, newRating) },
+                                    onRemove = { removeMovieFromActivePlaylist(movie) },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherPlaylistSelected(movie) },
+                                    onReorderByStep = { stepDelta -> movePlaylistMovieByStep(movie, stepDelta) },
+                                    cardTagPrefix = "playlist_movie_card_"
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.COMPACT -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            items(folderMovies, key = { it.id }, contentType = { "PLAYLIST_COMPACT" }) { movie ->
+                                val isChecked = movie.id in selectedForRemovalIds
+                                val effectiveSelectedCount = if (selectedForRemovalIds.isNotEmpty()) {
+                                    (selectedForRemovalIds + movie.id).size
+                                } else 1
+                                LibraryCompactRowCard(
+                                    movie = movie,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForRemovalIds = if (isChecked) selectedForRemovalIds - movie.id else selectedForRemovalIds + movie.id
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = { onUpdateStatus(movie.id, "Watched") },
+                                    onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
+                                    onRewatch = {
+                                        val r = if (movie.userRating > 0) movie.userRating else 8
+                                        onLogRewatch(movie, r, "Logged rewatch from playlist ${activePlaylist.name}", SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date()))
+                                    },
+                                    onAdjustRewatchCount = { delta -> onAdjustRewatchCount(movie.id, delta) },
+                                    onRemove = { removeMovieFromActivePlaylist(movie) },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherPlaylistSelected(movie) },
+                                    onReorderByStep = { stepDelta -> movePlaylistMovieByStep(movie, stepDelta) },
+                                    cardTagPrefix = "playlist_movie_card_"
+                                )
+                            }
+                        }
+                    }
+
+                    LibraryViewMode.LARGE_ICONS, LibraryViewMode.MEDIUM_ICONS, LibraryViewMode.SMALL_ICONS -> {
+                        val columns = when (currentViewMode) {
+                            LibraryViewMode.LARGE_ICONS -> 2
+                            LibraryViewMode.MEDIUM_ICONS -> 3
+                            LibraryViewMode.SMALL_ICONS -> 4
+                            else -> 2
+                        }
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(columns),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 110.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(folderMovies, key = { it.id }, contentType = { "PLAYLIST_GRID_$columns" }) { movie ->
+                                val isChecked = movie.id in selectedForRemovalIds
+                                val effectiveSelectedCount = if (selectedForRemovalIds.isNotEmpty()) {
+                                    (selectedForRemovalIds + movie.id).size
+                                } else 1
+                                LibraryIconGridCard(
+                                    movie = movie,
+                                    columns = columns,
+                                    isSelectedForDeletion = isChecked,
+                                    onToggleSelectForDeletion = {
+                                        selectedForRemovalIds = if (isChecked) selectedForRemovalIds - movie.id else selectedForRemovalIds + movie.id
+                                    },
+                                    onClick = { onMovieClick(movie) },
+                                    onMoveWatched = { onUpdateStatus(movie.id, "Watched") },
+                                    onMoveWatchlist = { onUpdateStatus(movie.id, "Watchlist") },
+                                    onRemove = { removeMovieFromActivePlaylist(movie) },
+                                    selectedCount = effectiveSelectedCount,
+                                    isPartOfActiveMultiDrag = activeDraggingAnchorId != null && activeDraggingAnchorId != movie.id && isChecked,
+                                    onPickedUpChanged = { pickedUp ->
+                                        activeDraggingAnchorId = if (pickedUp) movie.id else null
+                                    },
+                                    onGatherMultiSelected = { handleGatherPlaylistSelected(movie) },
+                                    onReorderByStep = { stepDelta -> movePlaylistMovieByStep(movie, stepDelta) },
+                                    cardTagPrefix = "playlist_movie_card_"
+                                )
                             }
                         }
                     }
@@ -934,15 +1259,27 @@ fun PlaylistsFoldersView(
                                     }
                                 }
 
-                                IconButton(
-                                    onClick = { onDeletePlaylistClick(pl) },
-                                    modifier = Modifier.testTag("delete_playlist_folder_${pl.name.lowercase().replace(" ", "_")}")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DeleteOutline,
-                                        contentDescription = "Delete Folder",
-                                        tint = Color(0xFFFF5252)
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = { onRenamePlaylistClick(pl) },
+                                        modifier = Modifier.testTag("rename_playlist_folder_${pl.name.lowercase().replace(" ", "_")}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "Rename Folder",
+                                            tint = ElectricCyan
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeletePlaylistClick(pl) },
+                                        modifier = Modifier.testTag("delete_playlist_folder_${pl.name.lowercase().replace(" ", "_")}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete Folder",
+                                            tint = Color(0xFFFF5252)
+                                        )
+                                    }
                                 }
                             }
 
@@ -1369,55 +1706,71 @@ private fun PreferenceRow(
 @Composable
 fun DiaryEntryCard(
     entry: DiaryEntry,
+    isCompactList: Boolean = false,
     onClick: () -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onReorderByStep: ((Int) -> Unit)? = null
 ) {
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
+            .holdToReorderItem(
+                itemKey = entry.id,
+                enabled = onReorderByStep != null,
+                isGrid = false,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
             .testTag("diary_entry_card_${entry.id}"),
-        cornerRadius = 22.dp,
+        cornerRadius = if (isCompactList) 16.dp else 22.dp,
         onClick = onClick
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.Top
+                .padding(if (isCompactList) 10.dp else 14.dp),
+            verticalAlignment = if (isCompactList) Alignment.CenterVertically else Alignment.Top
         ) {
             MoviePosterImage(
                 posterUrl = entry.posterUrl,
                 title = entry.movieTitle,
                 modifier = Modifier
-                    .width(74.dp)
-                    .height(108.dp)
-                    .clip(RoundedCornerShape(14.dp)),
+                    .width(if (isCompactList) 52.dp else 74.dp)
+                    .height(if (isCompactList) 76.dp else 108.dp)
+                    .clip(RoundedCornerShape(if (isCompactList) 10.dp else 14.dp)),
                 contentScale = ContentScale.Crop,
                 movieId = entry.titleId
             )
-            Spacer(modifier = Modifier.width(14.dp))
+            Spacer(modifier = Modifier.width(if (isCompactList) 10.dp else 14.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
                     Text(
                         text = entry.movieTitle.uppercase(),
-                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = if (isCompactList) 13.5.sp else 15.sp,
+                            lineHeight = if (isCompactList) 17.sp else 19.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
                         color = FrostWhite,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1f)
+                        maxLines = 3,
+                        softWrap = true,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 4.dp)
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Default.Edit, contentDescription = "Edit", tint = SteelBlue, modifier = Modifier.size(18.dp))
+                        IconButton(onClick = onEdit, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Edit, contentDescription = "Edit", tint = SteelBlue, modifier = Modifier.size(17.dp))
                         }
-                        IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFF5252), modifier = Modifier.size(18.dp))
+                        IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFFF5252), modifier = Modifier.size(17.dp))
                         }
                     }
                 }
@@ -1448,29 +1801,233 @@ fun DiaryEntryCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(if (isCompactList) 4.dp else 8.dp))
 
                 // Diary entry thoughts & review
                 Column {
                     if (entry.thoughts.isNotBlank()) {
                         Text(
                             text = entry.thoughts,
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 17.sp),
                             color = FrostWhite.copy(alpha = 0.9f),
-                            maxLines = 4
+                            maxLines = if (isCompactList) 2 else 4,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
-                    if (entry.review.isNotBlank() && entry.review != entry.thoughts) {
+                    if (!isCompactList && entry.review.isNotBlank() && entry.review != entry.thoughts) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "\"${entry.review}\"",
                             style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
                             color = IcyBlue.copy(alpha = 0.85f),
-                            maxLines = 3
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Compact View for Movie Diary (Smaller than List View — No Poster):
+ * Shows clearly visible, multi-line wrapped Movie Name, Date, Rating, and Edit/Delete actions.
+ */
+@Composable
+fun DiaryCompactRowCard(
+    entry: DiaryEntry,
+    onClick: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onReorderByStep: ((Int) -> Unit)? = null
+) {
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .holdToReorderItem(
+                itemKey = entry.id,
+                enabled = onReorderByStep != null,
+                isGrid = false,
+                stepThresholdDp = 52.dp,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
+            .testTag("diary_entry_card_${entry.id}"),
+        cornerRadius = 14.dp,
+        borderWidth = 1.1.dp,
+        onClick = onClick
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Text(
+                    text = entry.movieTitle,
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontSize = 13.5.sp,
+                        lineHeight = 17.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = FrostWhite,
+                    maxLines = 3,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = buildString {
+                        append(entry.entryDate)
+                        if (entry.rating > 0) append(" • ★ ${entry.rating}/10")
+                        if (entry.thoughts.isNotBlank()) append(" • ${entry.thoughts.take(40)}")
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                    color = SteelBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(onClick = onEdit, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit ${entry.movieTitle}", tint = SteelBlue, modifier = Modifier.size(16.dp))
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete ${entry.movieTitle}", tint = Color(0xFFFF5252), modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Icon Grid Card for Movie Diary (Large Icons = 2 cols, Medium Icons = 3 cols, Small Icons = 4 cols)
+ * Wraps movie titles properly across multiple lines.
+ */
+@Composable
+fun DiaryIconGridCard(
+    entry: DiaryEntry,
+    columns: Int,
+    onClick: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onReorderByStep: ((Int) -> Unit)? = null
+) {
+    val titleFontSize = when (columns) {
+        2 -> 13.sp
+        3 -> 11.5.sp
+        else -> 10.5.sp
+    }
+    val titleLineHeight = when (columns) {
+        2 -> 16.sp
+        3 -> 14.5.sp
+        else -> 13.sp
+    }
+
+    GlassCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .holdToReorderItem(
+                itemKey = entry.id,
+                enabled = onReorderByStep != null,
+                isGrid = true,
+                onMoveByStep = { step -> onReorderByStep?.invoke(step) }
+            )
+            .testTag("diary_entry_card_${entry.id}"),
+        cornerRadius = if (columns >= 4) 12.dp else 16.dp,
+        onClick = onClick
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.68f)
+            ) {
+                MoviePosterImage(
+                    posterUrl = entry.posterUrl,
+                    title = entry.movieTitle,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    movieId = entry.titleId
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (entry.rating > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(DeepBlack.copy(alpha = 0.72f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "★ ${entry.rating}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = ElectricCyan
+                            )
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.width(1.dp))
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(if (columns >= 4) 22.dp else 26.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(DeepBlack.copy(alpha = 0.68f))
+                            .clickable { onDelete() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Delete ${entry.movieTitle}",
+                            tint = Color(0xFFFF6B6B),
+                            modifier = Modifier.size(if (columns >= 4) 13.dp else 15.dp)
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = if (columns >= 4) 6.dp else 8.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = entry.movieTitle,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = titleFontSize,
+                        lineHeight = titleLineHeight,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = FrostWhite,
+                    maxLines = if (columns >= 4) 3 else 2,
+                    softWrap = true,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = entry.entryDate,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                    color = SteelBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
